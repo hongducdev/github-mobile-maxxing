@@ -439,4 +439,27 @@ class PullReviewHelpersTest {
         assertEquals(listOf("t-line-10"), grouped[10]?.map { it.id })
         assertEquals(listOf("t-file"), grouped[null]?.map { it.id })
     }
+
+    @Test
+    fun deletingPendingReplyDropsLocalRetentionSoRefreshCannotResurrectIt() {
+        val pendingA = reviewComment("pending-a", body = "Delete me", isPending = true)
+        val pendingB = reviewComment("pending-b", body = "Keep me", isPending = true)
+        val retention = mapOf("PRRT_1" to listOf(pendingA, pendingB))
+
+        val afterDeleteA = removePendingLocalReply(retention, pendingA.id)
+        assertEquals(listOf("pending-b"), afterDeleteA["PRRT_1"]?.map { it.id })
+
+        val afterDeleteAll = removePendingLocalReply(afterDeleteA, pendingB.id)
+        assertTrue(afterDeleteAll.isEmpty())
+        assertEquals(retention, removePendingLocalReply(retention, "missing-id"))
+
+        // A later server snapshot omitting the deleted reply must not re-attach it.
+        val snapshot = PullReviewSyncState(
+            threads = listOf(reviewThread("PRRT_1", listOf(reviewComment("c1"))))
+        )
+        val merged = mergeReviewSyncRefreshWithLocalReplies(snapshot, afterDeleteAll)
+        assertEquals(listOf("c1"), merged.state.threads.single().comments.map { it.id })
+        assertTrue(merged.state.pendingReview == null)
+        assertTrue(merged.pendingLocalReplies.isEmpty())
+    }
 }

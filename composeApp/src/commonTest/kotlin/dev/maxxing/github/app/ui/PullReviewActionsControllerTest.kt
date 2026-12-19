@@ -1302,4 +1302,408 @@ class PullReviewActionsControllerTest {
         assertTrue(appliedFinal.pendingLocalReplies.isEmpty())
         assertEquals(listOf("c1", "c2"), appliedFinal.localState.threads.single().comments.map { it.id })
     }
+
+    @Test
+    fun reviewMutationFollowUpRefreshBlocksDismissUntilAppliedAndClearsBusy() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val activeHistory = mutableListOf<Int>()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source) { activeHistory += it }
+        val refreshGate = CompletableDeferred<Result<PullReviewSyncState>>()
+        source.fetchSync = { refreshGate.await() }
+        val fresh = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.VIEWED),
+            pendingReview = null,
+            threads = listOf(thread(comments = listOf(comment("published"))))
+        )
+        val preState = PullReviewSyncState(
+            pendingReview = PendingPullReview(
+                id = "PRR_pending",
+                comments = listOf(comment("draft", isPending = true))
+            ),
+            threads = emptyList()
+        )
+        var localState = preState
+        var parentState: PullReviewSyncState? = null
+        var actionBusy = false
+        val events = mutableListOf<String>()
+        var afterRefreshCount = 0
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            currentState = { localState },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = { outcome ->
+                assertNull(outcome.error)
+                localState = outcome.state
+                parentState = outcome.state
+            },
+            setActionBusy = { actionBusy = it }
+        )
+
+        val job = controller.launch(
+            scope = this,
+            mutation = { Result.success(Unit) },
+            onSuccess = { events += "submitted" },
+            onFailure = { error("mutation must not fail") },
+            onAfterRefresh = {
+                afterRefreshCount += 1
+                events += "detail-reload"
+            }
+        )
+
+        // Busy is claimed synchronously before the coroutine starts.
+        assertTrue(actionBusy)
+        assertTrue(controller.isBusy)
+        assertFalse(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
+        runCurrent()
+        assertEquals(listOf("submitted"), events)
+        assertEquals(1, coordinator.activeRequests)
+        assertTrue(actionBusy)
+        assertFalse(
+            reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()),
+            "Dismiss must stay blocked while the follow-up refresh carries the mutation result"
+        )
+        assertNull(parentState)
+        assertEquals(0, afterRefreshCount)
+
+        refreshGate.complete(Result.success(fresh))
+        job.join()
+        assertEquals(fresh, localState)
+        assertEquals(fresh, parentState, "Parent must receive the post-mutation refresh snapshot")
+        assertEquals(1, afterRefreshCount)
+        assertEquals(listOf("submitted", "detail-reload"), events)
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertTrue(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
+        assertEquals(0, coordinator.activeRequests)
+        assertEquals(listOf(1, 0), activeHistory)
+    }
+
+    @Test
+    fun supersededPendingMutationRefreshClearsBusyAndKeepsNewerParentState() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val activeHistory = mutableListOf<Int>()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source) { activeHistory += it }
+        val firstGate = CompletableDeferred<Result<PullReviewSyncState>>()
+        val staleState = PullReviewSyncState(threads = listOf(thread(comments = listOf(comment("stale")))))
+        val newerState = PullReviewSyncState(threads = listOf(thread(comments = listOf(comment("fresh")))))
+        var calls = 0
+        source.fetchSync = {
+            calls++
+            if (calls == 1) firstGate.await() else Result.success(newerState)
+        }
+        var localState = PullReviewSyncState(threads = listOf(thread(comments = listOf(comment("old")))))
+        var parentState: PullReviewSyncState? = null
+        var actionBusy = false
+        val applied = mutableListOf<PullReviewSyncState>()
+        val deleted = mutableListOf<String>()
+        val errors = mutableListOf<String>()
+        var afterRefresh = 0
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            currentState = { localState },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = { outcome -> applied += outcome.state },
+            setActionBusy = { actionBusy = it }
+        )
+
+        val job = controller.launch(
+            scope = this,
+            mutation = { Result.success("deleted-comment") },
+            onSuccess = { value ->
+                deleted += value
+                localState = localState.copy(threads = listOf(thread(comments = listOf(comment("old")))))
+            },
+            onFailure = { error("pending delete must succeed") },
+            onAfterRefresh = { afterRefresh += 1 }
+        )
+        runCurrent()
+        assertEquals(1, coordinator.activeRequests)
+        assertTrue(actionBusy)
+        assertEquals(listOf("deleted-comment"), deleted)
+
+        // A newer parent refresh supersedes the pending mutation's follow-up refresh.
+        val newerJob = async { coordinator.run({ localState }, { emptyMap() }, forceRefresh = true) }
+        runCurrent()
+        val newerOutcome = newerJob.await()
+        assertTrue(newerOutcome.wasLatest)
+        localState = newerOutcome.state
+        parentState = newerOutcome.state
+        assertEquals(1, coordinator.activeRequests)
+
+        firstGate.complete(Result.success(staleState))
+        job.join()
+
+        assertTrue(applied.isEmpty(), "Superseded stale refresh must not be applied")
+        assertTrue(errors.isEmpty())
+        assertEquals(newerState, parentState)
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertEquals(1, afterRefresh)
+        assertTrue(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
+        assertEquals(0, coordinator.activeRequests)
+        assertEquals(listOf(1, 2, 1, 0), activeHistory)
+    }
+
+    @Test
+    fun reviewMutationFailureAndCancellationClearBusyWithoutStuckState() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var actionBusy = false
+        val errors = mutableListOf<Throwable>()
+        var afterRefresh = 0
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            currentState = { PullReviewSyncState() },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = { error("no refresh outcome expected") },
+            setActionBusy = { actionBusy = it }
+        )
+
+        val failed = controller.launch<Unit>(
+            scope = this,
+            mutation = { Result.failure(IllegalStateException("HTTP 403")) },
+            onSuccess = { error("success must not run") },
+            onFailure = { errors += it },
+            onAfterRefresh = { afterRefresh += 1 }
+        )
+        failed.join()
+        assertEquals("HTTP 403", errors.single().message)
+        assertEquals(0, afterRefresh)
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertTrue(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
+        assertEquals(0, coordinator.activeRequests)
+
+        val gate = CompletableDeferred<Result<PullReviewSyncState>>()
+        source.fetchSync = { gate.await() }
+        val cancelled = controller.launch(
+            scope = this,
+            mutation = { Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("cancellation must not report a mutation failure") },
+            onAfterRefresh = { error("cancelled refresh must not run after-refresh") }
+        )
+        runCurrent()
+        assertTrue(actionBusy)
+        assertEquals(1, coordinator.activeRequests)
+        cancelled.cancelAndJoin()
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertTrue(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
+        assertEquals(0, coordinator.activeRequests)
+    }
+
+    @Test
+    fun markViewedAcceptedDeltaSurvivesLaterFollowUpRefreshFailure() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        val gateA = CompletableDeferred<Result<Unit>>()
+        val gateB = CompletableDeferred<Result<Unit>>()
+        source.setViewedResult = { _, path, _ ->
+            when (path) {
+                "src/A.kt" -> gateA.await()
+                "src/B.kt" -> gateB.await()
+                else -> Result.success(Unit)
+            }
+        }
+        val snapshotAfterA = PullReviewSyncState(
+            viewedStates = mapOf(
+                "src/A.kt" to FileViewedState.VIEWED,
+                "src/B.kt" to FileViewedState.UNVIEWED
+            )
+        )
+        var fetchCalls = 0
+        source.fetchSync = {
+            fetchCalls++
+            if (fetchCalls == 1) {
+                Result.success(snapshotAfterA)
+            } else {
+                Result.failure(IllegalStateException("follow-up refresh failed"))
+            }
+        }
+        var liveState = PullReviewSyncState(
+            viewedStates = mapOf(
+                "src/A.kt" to FileViewedState.UNVIEWED,
+                "src/B.kt" to FileViewedState.UNVIEWED
+            )
+        )
+        val changeA = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = changeA.optimisticState
+        val changeB = beginFileViewedMutation(liveState, "src/B.kt", nextViewed = true, session = session)
+        liveState = changeB.optimisticState
+        val published = mutableListOf<PullReviewSyncState>()
+        val syncErrors = mutableListOf<Throwable>()
+
+        suspend fun runChange(change: FileViewedMutationChange): FileViewedMutationResult =
+            executeFileViewedMutation(
+                pullRequestId = "PR_1",
+                change = change,
+                currentState = { liveState },
+                pendingLocalReplies = { emptyMap() },
+                applyState = { liveState = it },
+                publishState = { published += it },
+                source = source,
+                session = session,
+                coordinator = coordinator,
+                onViewedError = { error("viewed mutation should succeed") },
+                onSyncError = { syncErrors += it }
+            )
+
+        val jobA = async { runChange(changeA) }
+        val jobB = async { runChange(changeB) }
+        runCurrent()
+        gateA.complete(Result.success(Unit))
+        val resultA = jobA.await()
+        assertTrue(resultA.succeeded)
+        assertTrue(resultA.refreshApplied)
+        assertEquals(
+            FileViewedState.UNVIEWED,
+            liveState.viewedStates["src/B.kt"],
+            "A's server snapshot overwrites B's optimistic state before B completes"
+        )
+
+        gateB.complete(Result.success(Unit))
+        val resultB = jobB.await()
+        assertTrue(resultB.succeeded)
+        assertFalse(resultB.refreshApplied)
+        assertNotNull(resultB.refreshError)
+        assertEquals(
+            FileViewedState.VIEWED,
+            liveState.viewedStates["src/B.kt"],
+            "Server-accepted Mark Viewed delta must survive a failed follow-up refresh"
+        )
+        assertEquals(FileViewedState.VIEWED, liveState.viewedStates["src/A.kt"])
+        assertEquals(FileViewedState.VIEWED, published.last().viewedStates["src/B.kt"])
+        assertEquals(1, syncErrors.size)
+        assertEquals(0, coordinator.activeRequests)
+    }
+
+    @Test
+    fun markViewedSupersededByParentRefreshRetainsDeltaAfterRefreshFailure() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        val staleParentSnapshot = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED)
+        )
+        val bRefreshGate = CompletableDeferred<Result<PullReviewSyncState>>()
+        var fetchCalls = 0
+        source.fetchSync = {
+            fetchCalls++
+            if (fetchCalls == 1) bRefreshGate.await() else Result.success(staleParentSnapshot)
+        }
+        var liveState = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED)
+        )
+        val change = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = change.optimisticState
+        val published = mutableListOf<PullReviewSyncState>()
+        val syncErrors = mutableListOf<Throwable>()
+        val job = async {
+            executeFileViewedMutation(
+                pullRequestId = "PR_1",
+                change = change,
+                currentState = { liveState },
+                pendingLocalReplies = { emptyMap() },
+                applyState = { liveState = it },
+                publishState = { published += it },
+                source = source,
+                session = session,
+                coordinator = coordinator,
+                onViewedError = { error("viewed mutation should succeed") },
+                onSyncError = { syncErrors += it }
+            )
+        }
+        runCurrent()
+        assertEquals(1, coordinator.activeRequests)
+
+        // A parent refresh supersedes Mark Viewed's follow-up refresh and applies a stale
+        // snapshot that drops the optimistic viewed state from the live screen state.
+        val parentOutcome = coordinator.run({ liveState }, { emptyMap() }, forceRefresh = true)
+        assertTrue(parentOutcome.wasLatest)
+        liveState = parentOutcome.state
+        assertEquals(FileViewedState.UNVIEWED, liveState.viewedStates["src/A.kt"])
+
+        bRefreshGate.complete(Result.failure(IllegalStateException("late refresh failed")))
+        val result = job.await()
+        assertTrue(result.succeeded)
+        assertFalse(result.refreshApplied)
+        assertEquals(
+            FileViewedState.VIEWED,
+            liveState.viewedStates["src/A.kt"],
+            "Parent supersede plus refresh failure must retain the accepted delta"
+        )
+        assertEquals(FileViewedState.VIEWED, published.last().viewedStates["src/A.kt"])
+        assertTrue(syncErrors.isEmpty(), "Superseded refresh failure is not surfaced as a sync error")
+        assertEquals(0, coordinator.activeRequests)
+    }
+
+    @Test
+    fun markViewedStaleCompletionDoesNotOverwriteNewerSameFileToggle() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var liveState = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED)
+        )
+        val olderChange = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = olderChange.optimisticState
+        val newerChange = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = false, session = session)
+        liveState = newerChange.optimisticState
+        assertEquals(FileViewedState.UNVIEWED, liveState.viewedStates["src/A.kt"])
+
+        source.fetchSync = {
+            Result.success(
+                PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.VIEWED))
+            )
+        }
+        val published = mutableListOf<PullReviewSyncState>()
+
+        suspend fun runChange(change: FileViewedMutationChange): FileViewedMutationResult =
+            executeFileViewedMutation(
+                pullRequestId = "PR_1",
+                change = change,
+                currentState = { liveState },
+                pendingLocalReplies = { emptyMap() },
+                applyState = { liveState = it },
+                publishState = { published += it },
+                source = source,
+                session = session,
+                coordinator = coordinator,
+                onViewedError = { error("viewed mutation should succeed") },
+                onSyncError = { error("unexpected sync error") }
+            )
+
+        val olderResult = runChange(olderChange)
+        assertTrue(olderResult.succeeded)
+        assertFalse(olderResult.refreshApplied)
+        assertEquals(
+            FileViewedState.UNVIEWED,
+            liveState.viewedStates["src/A.kt"],
+            "An older same-file toggle completion must not clobber the newer toggle"
+        )
+        assertTrue(published.isEmpty())
+
+        source.fetchSync = {
+            Result.success(
+                PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED))
+            )
+        }
+        val newerResult = runChange(newerChange)
+        assertTrue(newerResult.succeeded)
+        assertTrue(newerResult.refreshApplied)
+        assertEquals(FileViewedState.UNVIEWED, liveState.viewedStates["src/A.kt"])
+        assertEquals(listOf(FileViewedState.UNVIEWED), published.map { it.viewedStates["src/A.kt"] })
+    }
+
+    @Test
+    fun markViewedStartsOnlyWhenNoMutationInFlight() {
+        assertTrue(canStartFileViewedMutation(actionBusy = false, viewedMutationsInFlight = 0))
+        assertFalse(canStartFileViewedMutation(actionBusy = true, viewedMutationsInFlight = 0))
+        assertFalse(canStartFileViewedMutation(actionBusy = false, viewedMutationsInFlight = 1))
+    }
 }

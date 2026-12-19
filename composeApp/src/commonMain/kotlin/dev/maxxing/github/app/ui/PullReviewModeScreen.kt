@@ -266,29 +266,37 @@ internal fun PullReviewModeScreen(
         }
     }
 
+    fun applySyncOutcome(outcome: ReviewSyncRefreshOutcome) {
+        val error = outcome.error
+        if (error != null) {
+            // A failed refresh must not roll live state back to a stale pre-refresh snapshot.
+            onMessage(strings.errorMessage(error, strings.reviewModeSyncError))
+        } else {
+            localSyncState = outcome.state
+            pendingLocalReplies = outcome.pendingLocalReplies
+            publishLocalSyncState(outcome.state)
+        }
+    }
+
     suspend fun refreshSyncStateNow(forceRefresh: Boolean) {
         val outcome = syncCoordinator.run(
             currentState = { localSyncState },
             pendingLocalReplies = { pendingLocalReplies },
             forceRefresh = forceRefresh
         )
-        if (!outcome.wasLatest) return
-        localSyncState = outcome.state
-        pendingLocalReplies = outcome.pendingLocalReplies
-        val error = outcome.error
-        if (error != null) {
-            onMessage(strings.errorMessage(error, strings.reviewModeSyncError))
-        } else {
-            publishLocalSyncState(outcome.state)
-        }
+        if (outcome.wasLatest) applySyncOutcome(outcome)
     }
 
-    fun refreshSyncState(forceRefresh: Boolean = true) {
-        scope.launch { refreshSyncStateNow(forceRefresh) }
-    }
+    val mutationActions = ReviewMutationRefreshController(
+        coordinator = syncCoordinator,
+        currentState = { localSyncState },
+        pendingLocalReplies = { pendingLocalReplies },
+        applyOutcome = { outcome -> applySyncOutcome(outcome) },
+        setActionBusy = { actionBusy = it }
+    )
 
     LaunchedEffect(target.owner, target.repo, target.number) {
-        refreshSyncState(forceRefresh = syncState == null)
+        scope.launch { refreshSyncStateNow(forceRefresh = syncState == null) }
     }
 
     val currentEntry = entries.getOrNull(pagerState.currentPage)
@@ -329,7 +337,7 @@ internal fun PullReviewModeScreen(
 
     val toggleCurrentFileViewed: () -> Unit = {
         val entry = currentEntry
-        if (entry != null && !actionBusy) {
+        if (entry != null && canStartFileViewedMutation(actionBusy, viewedMutationsInFlight)) {
             val path = entry.file.filename
             val nextViewed = localSyncState.viewedStates[path] != FileViewedState.VIEWED
             val change = beginFileViewedMutation(
@@ -422,31 +430,33 @@ internal fun PullReviewModeScreen(
     }
 
     fun submitReviewNow(event: ReviewEvent, summaryBody: String) {
-        scope.launch {
-            actionBusy = true
-            try {
+        val pendingReviewId = localSyncState.pendingReview?.id
+        mutationActions.launch(
+            scope = scope,
+            mutation = {
                 container.repository.submitPullReview(
                     owner = target.owner,
                     repo = target.repo,
                     number = target.number,
                     event = event,
                     body = summaryBody,
-                    pendingReviewId = localSyncState.pendingReview?.id
-                ).onSuccess {
-                    reviewSummaryBody = ""
-                    showSubmitSheet = false
-                    onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
-                    refreshSyncState(forceRefresh = true)
-                    // Detail refresh must not fetch review sync too: Review Mode owns the guarded
-                    // refresh so a delayed parent response cannot overwrite optimistic thread state.
-                    onReloadDetail(false)
-                }.onFailure { err ->
-                    onMessage(strings.errorMessage(err, strings.issueReviewFailed))
-                }
-            } finally {
-                actionBusy = false
+                    pendingReviewId = pendingReviewId
+                )
+            },
+            onSuccess = {
+                reviewSummaryBody = ""
+                showSubmitSheet = false
+                onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
+            },
+            onFailure = { err ->
+                onMessage(strings.errorMessage(err, strings.issueReviewFailed))
+            },
+            onAfterRefresh = {
+                // Detail refresh must not fetch review sync too: Review Mode owns the guarded
+                // refresh so a delayed parent response cannot overwrite optimistic thread state.
+                onReloadDetail(false)
             }
-        }
+        )
     }
 
     fun toggleThreadResolved(thread: PullReviewThread) {
@@ -646,7 +656,7 @@ internal fun PullReviewModeScreen(
                                     )
                                 }
                             }
-                            if (syncBusy || actionBusy) {
+                            if (syncBusy || actionBusy || viewedMutationsInFlight > 0) {
                                 MaxxingWavyProgress()
                             } else if (totalCount > 0) {
                                 MaxxingWavyProgress(progress = animatedProgress)
@@ -675,7 +685,7 @@ internal fun PullReviewModeScreen(
                             canMerge = canMergeFromCompletion,
                             selectedMergeMethod = selectedMergeMethod,
                             allowedMergeMethods = allowedMergeMethods,
-                            actionBusy = actionBusy,
+                            actionBusy = actionBusy || viewedMutationsInFlight > 0,
                             onApprove = {
                                 if (pendingComments.isNotEmpty() || reviewSummaryBody.isNotBlank()) {
                                     reviewEvent = ReviewEvent.APPROVE
@@ -748,18 +758,26 @@ internal fun PullReviewModeScreen(
                                 } else null,
                                 onEditPendingComment = { openEditPendingComposer(it) },
                                 onDeletePendingComment = { comment ->
-                                    scope.launch {
-                                        actionBusy = true
-                                        container.repository.deletePendingReviewComment(
-                                            target.owner, target.repo, target.number, comment.id
-                                        ).onSuccess {
+                                    mutationActions.launch(
+                                        scope = scope,
+                                        mutation = {
+                                            container.repository.deletePendingReviewComment(
+                                                target.owner, target.repo, target.number, comment.id
+                                            )
+                                        },
+                                        onSuccess = {
+                                            pendingLocalReplies = removePendingLocalReply(
+                                                pendingLocalReplies,
+                                                comment.id
+                                            )
                                             onMessage(strings.reviewModePendingDeleted)
-                                            refreshSyncState(forceRefresh = true)
-                                        }.onFailure { err ->
-                                            onMessage(strings.errorMessage(err, strings.reviewModePendingDeleteError))
+                                        },
+                                        onFailure = { err ->
+                                            onMessage(
+                                                strings.errorMessage(err, strings.reviewModePendingDeleteError)
+                                            )
                                         }
-                                        actionBusy = false
-                                    }
+                                    )
                                 }
                             )
                         }
@@ -780,7 +798,7 @@ internal fun PullReviewModeScreen(
                         pendingCount = pendingComments.size,
                         allFilesViewed = allFilesViewed,
                         canComment = canComment,
-                        actionBusy = actionBusy,
+                        actionBusy = actionBusy || viewedMutationsInFlight > 0,
                         onPrev = {
                             if (hasPrev) {
                                 scope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
@@ -1060,18 +1078,29 @@ internal fun PullReviewModeScreen(
                                         IconButton(
                                             enabled = !actionBusy,
                                             onClick = {
-                                                scope.launch {
-                                                    actionBusy = true
-                                                    container.repository.deletePendingReviewComment(
-                                                        target.owner, target.repo, target.number, pending.id
-                                                    ).onSuccess {
+                                                mutationActions.launch(
+                                                    scope = scope,
+                                                    mutation = {
+                                                        container.repository.deletePendingReviewComment(
+                                                            target.owner, target.repo, target.number, pending.id
+                                                        )
+                                                    },
+                                                    onSuccess = {
+                                                        pendingLocalReplies = removePendingLocalReply(
+                                                            pendingLocalReplies,
+                                                            pending.id
+                                                        )
                                                         onMessage(strings.reviewModePendingDeleted)
-                                                        refreshSyncState(forceRefresh = true)
-                                                    }.onFailure { err ->
-                                                        onMessage(strings.errorMessage(err, strings.reviewModePendingDeleteError))
+                                                    },
+                                                    onFailure = { err ->
+                                                        onMessage(
+                                                            strings.errorMessage(
+                                                                err,
+                                                                strings.reviewModePendingDeleteError
+                                                            )
+                                                        )
                                                     }
-                                                    actionBusy = false
-                                                }
+                                                )
                                             },
                                             modifier = Modifier.size(28.dp)
                                         ) {
@@ -1160,19 +1189,22 @@ internal fun PullReviewModeScreen(
                     onClick = {
                         showDiscardPendingConfirm = false
                         val revId = pendingId ?: return@Button
-                        scope.launch {
-                            actionBusy = true
-                            container.repository.discardPendingPullReview(
-                                target.owner, target.repo, target.number, revId
-                            ).onSuccess {
+                        mutationActions.launch(
+                            scope = scope,
+                            mutation = {
+                                container.repository.discardPendingPullReview(
+                                    target.owner, target.repo, target.number, revId
+                                )
+                            },
+                            onSuccess = {
+                                pendingLocalReplies = emptyMap()
                                 showSubmitSheet = false
                                 onMessage(strings.reviewModePendingDiscarded)
-                                refreshSyncState(forceRefresh = true)
-                            }.onFailure { err ->
+                            },
+                            onFailure = { err ->
                                 onMessage(strings.errorMessage(err, strings.reviewModePendingDiscardError))
                             }
-                            actionBusy = false
-                        }
+                        )
                     }
                 ) { Text(strings.reviewModeDiscardAction) }
             },
@@ -1281,64 +1313,79 @@ internal fun PullReviewModeScreen(
                 // failure can be retried with the same contents. Only an explicit cancel or a
                 // successful submit clears it.
                 composerState = composerState.beginSubmit()
-                scope.launch {
-                    actionBusy = true
-                    if (editing != null) {
-                        container.repository.updatePendingReviewComment(
-                            target.owner, target.repo, target.number, editing.id, finalBody
-                        ).onSuccess {
+                val pendingReviewIdAtSave = localSyncState.pendingReview?.id
+                if (editing != null) {
+                    mutationActions.launch(
+                        scope = scope,
+                        mutation = {
+                            container.repository.updatePendingReviewComment(
+                                target.owner, target.repo, target.number, editing.id, finalBody
+                            )
+                        },
+                        onSuccess = {
                             onMessage(strings.reviewModePendingUpdated)
                             composerState = composerState.succeedSubmit()
-                            refreshSyncState(forceRefresh = true)
-                        }.onFailure { err ->
+                        },
+                        onFailure = { err ->
                             val message = strings.errorMessage(err, strings.reviewModePendingSaveError)
                             composerState = composerState.failSubmit(message)
                             onMessage(message)
                         }
-                    } else if (activeDraft.saveAsPending) {
-                        container.repository.addPendingReviewComment(
-                            owner = target.owner,
-                            repo = target.repo,
-                            number = target.number,
-                            pullRequestId = detail.id,
-                            commitOid = detail.headRefOid,
-                            existingPendingReviewId = localSyncState.pendingReview?.id,
-                            path = activeTarget.filePath,
-                            body = finalBody,
-                            line = activeTarget.lineNumber,
-                            side = activeTarget.side,
-                            startLine = startLineForMulti,
-                            startSide = if (startLineForMulti != null) activeTarget.side else null
-                        ).onSuccess {
+                    )
+                } else if (activeDraft.saveAsPending) {
+                    mutationActions.launch(
+                        scope = scope,
+                        mutation = {
+                            container.repository.addPendingReviewComment(
+                                owner = target.owner,
+                                repo = target.repo,
+                                number = target.number,
+                                pullRequestId = detail.id,
+                                commitOid = detail.headRefOid,
+                                existingPendingReviewId = pendingReviewIdAtSave,
+                                path = activeTarget.filePath,
+                                body = finalBody,
+                                line = activeTarget.lineNumber,
+                                side = activeTarget.side,
+                                startLine = startLineForMulti,
+                                startSide = if (startLineForMulti != null) activeTarget.side else null
+                            )
+                        },
+                        onSuccess = {
                             onMessage(strings.reviewModePendingAdded)
                             composerState = composerState.succeedSubmit()
-                            refreshSyncState(forceRefresh = true)
-                        }.onFailure { err ->
+                        },
+                        onFailure = { err ->
                             val message = strings.errorMessage(err, strings.reviewModePendingSaveError)
                             composerState = composerState.failSubmit(message)
                             onMessage(message)
                         }
-                    } else {
-                        container.repository.createPullDiffComment(
-                            owner = target.owner,
-                            repo = target.repo,
-                            number = target.number,
-                            commitId = sha.orEmpty(),
-                            path = activeTarget.filePath,
-                            body = finalBody,
-                            line = activeTarget.lineNumber,
-                            side = activeTarget.side
-                        ).onSuccess {
+                    )
+                } else {
+                    mutationActions.launch(
+                        scope = scope,
+                        mutation = {
+                            container.repository.createPullDiffComment(
+                                owner = target.owner,
+                                repo = target.repo,
+                                number = target.number,
+                                commitId = sha.orEmpty(),
+                                path = activeTarget.filePath,
+                                body = finalBody,
+                                line = activeTarget.lineNumber,
+                                side = activeTarget.side
+                            )
+                        },
+                        onSuccess = {
                             onMessage(strings.addedInlineDiffComment)
                             composerState = composerState.succeedSubmit()
-                            refreshSyncState(forceRefresh = true)
-                        }.onFailure { err ->
+                        },
+                        onFailure = { err ->
                             val message = strings.errorMessage(err, strings.failedPostDiffComment)
                             composerState = composerState.failSubmit(message)
                             onMessage(message)
                         }
-                    }
-                    actionBusy = false
+                    )
                 }
             }
         )
@@ -1347,7 +1394,7 @@ internal fun PullReviewModeScreen(
 
 @OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
-private fun ReviewModeFloatingToolbar(
+internal fun ReviewModeFloatingToolbar(
     hasPrev: Boolean,
     hasNext: Boolean,
     isCurrentViewed: Boolean,

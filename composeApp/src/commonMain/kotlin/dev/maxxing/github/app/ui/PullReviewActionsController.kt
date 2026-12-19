@@ -60,12 +60,25 @@ internal class RepositoryPullReviewActionsSource(
  */
 internal class ReviewSyncSession {
     private val guard = LatestRequestGuard()
+    private var fileViewedSequence: Long = 0L
+    private val latestFileViewedByPath = mutableMapOf<String, Long>()
 
     fun beginRefresh(): Int = guard.next()
 
     fun markLocalMutation(): Int = guard.next()
 
     fun isLatest(token: Int): Boolean = guard.isLatest(token)
+
+    /** Registers a newer local Mark Viewed toggle for [path] and returns its generation. */
+    fun registerFileViewedMutation(path: String): Long {
+        val generation = ++fileViewedSequence
+        latestFileViewedByPath[path] = generation
+        return generation
+    }
+
+    /** Whether no newer Mark Viewed toggle for [path] has been registered since [generation]. */
+    fun isLatestFileViewedMutation(path: String, generation: Long): Boolean =
+        latestFileViewedByPath[path] == generation
 }
 
 /**

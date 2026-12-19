@@ -339,6 +339,21 @@ fun applyThreadResolution(
     }
 )
 
+/**
+ * Drops a deleted/discarded pending comment from local reply retention so a later server snapshot
+ * cannot re-attach it as a "missing" just-posted reply.
+ */
+fun removePendingLocalReply(
+    pendingLocalReplies: Map<String, List<PullReviewComment>>,
+    commentId: String
+): Map<String, List<PullReviewComment>> {
+    if (pendingLocalReplies.isEmpty()) return pendingLocalReplies
+    return pendingLocalReplies.mapNotNull { (threadId, replies) ->
+        val remaining = replies.filterNot { it.id == commentId }
+        if (remaining.isEmpty()) null else threadId to remaining
+    }.toMap()
+}
+
 data class ReviewSyncMergeResult(
     val state: PullReviewSyncState,
     val pendingLocalReplies: Map<String, List<PullReviewComment>>

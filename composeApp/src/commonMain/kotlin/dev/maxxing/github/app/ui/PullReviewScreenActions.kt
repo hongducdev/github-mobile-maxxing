@@ -5,6 +5,9 @@ import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
 import dev.maxxing.github.model.PullReviewThread
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 
 internal data class ThreadReplySubmissionClaim(
     val replyUi: ThreadReplyUiState,
@@ -97,12 +100,73 @@ internal class ThreadReplySubmissionController(
     }
 }
 
+/**
+ * Production orchestration for review mutations that must complete a guarded follow-up sync
+ * refresh before returning to idle. [launch] claims busy synchronously before the coroutine
+ * starts, awaits the follow-up refresh while busy stays true, and releases busy in `finally` on
+ * success, failure, supersession, or cancellation.
+ */
+internal class ReviewMutationRefreshController(
+    private val coordinator: ReviewSyncRefreshCoordinator,
+    private val currentState: () -> PullReviewSyncState,
+    private val pendingLocalReplies: () -> Map<String, List<PullReviewComment>>,
+    private val applyOutcome: (ReviewSyncRefreshOutcome) -> Unit,
+    private val setActionBusy: (Boolean) -> Unit
+) {
+    var inFlight: Int = 0
+        private set
+
+    val isBusy: Boolean get() = inFlight > 0
+
+    fun <T> launch(
+        scope: CoroutineScope,
+        mutation: suspend () -> Result<T>,
+        onSuccess: suspend (T) -> Unit,
+        onFailure: (Throwable) -> Unit,
+        onAfterRefresh: () -> Unit = {}
+    ): Job {
+        inFlight += 1
+        setActionBusy(true)
+        return scope.launch {
+            try {
+                val result = mutation()
+                val error = result.exceptionOrNull()
+                if (error != null) {
+                    onFailure(error)
+                } else {
+                    onSuccess(result.getOrThrow())
+                    val outcome = coordinator.run(
+                        currentState = currentState,
+                        pendingLocalReplies = pendingLocalReplies,
+                        forceRefresh = true
+                    )
+                    if (outcome.wasLatest) applyOutcome(outcome)
+                    onAfterRefresh()
+                }
+            } catch (err: CancellationException) {
+                throw err
+            } catch (err: Throwable) {
+                onFailure(err)
+            } finally {
+                inFlight = (inFlight - 1).coerceAtLeast(0)
+                setActionBusy(inFlight > 0)
+            }
+        }
+    }
+}
+
+internal fun canStartFileViewedMutation(
+    actionBusy: Boolean,
+    viewedMutationsInFlight: Int
+): Boolean = !actionBusy && viewedMutationsInFlight <= 0
+
 internal data class FileViewedMutationChange(
     val path: String,
     val nextViewed: Boolean,
     val previousViewed: FileViewedState,
     val optimisticViewed: FileViewedState,
-    val optimisticState: PullReviewSyncState
+    val optimisticState: PullReviewSyncState,
+    val generation: Long
 )
 
 /**
@@ -121,13 +185,31 @@ internal fun beginFileViewedMutation(
         viewedStates = currentState.viewedStates + (path to optimisticViewed)
     )
     session.markLocalMutation()
+    val generation = session.registerFileViewedMutation(path)
     return FileViewedMutationChange(
         path = path,
         nextViewed = nextViewed,
         previousViewed = previousViewed,
         optimisticViewed = optimisticViewed,
-        optimisticState = optimisticState
+        optimisticState = optimisticState,
+        generation = generation
     )
+}
+
+/**
+ * Re-applies a server-accepted Mark Viewed delta when a snapshot still reflects the previous
+ * state. A third state or a newer same-path toggle wins.
+ */
+private fun mergeSuccessfulFileViewedDelta(
+    state: PullReviewSyncState,
+    change: FileViewedMutationChange,
+    session: ReviewSyncSession
+): PullReviewSyncState {
+    if (!session.isLatestFileViewedMutation(change.path, change.generation)) return state
+    val current = state.viewedStates[change.path] ?: FileViewedState.UNVIEWED
+    if (current == change.optimisticViewed) return state
+    if (current != change.previousViewed) return state
+    return state.copy(viewedStates = state.viewedStates + (change.path to change.optimisticViewed))
 }
 
 internal data class FileViewedMutationResult(
@@ -159,7 +241,12 @@ internal suspend fun executeFileViewedMutation(
     val mutation = source.setFileViewed(pullRequestId, change.path, change.nextViewed)
     val mutationError = mutation.exceptionOrNull()
     if (mutationError != null) {
+        val stillLatestToggle = session.isLatestFileViewedMutation(change.path, change.generation)
         session.markLocalMutation()
+        if (!stillLatestToggle) {
+            onViewedError(mutationError)
+            return FileViewedMutationResult(succeeded = false, error = mutationError)
+        }
         val live = currentState()
         val liveViewed = live.viewedStates[change.path] ?: FileViewedState.UNVIEWED
         if (liveViewed == change.optimisticViewed) {
@@ -194,23 +281,33 @@ internal suspend fun executeFileViewedMutation(
     }
 
     val refresh = coordinator.run(
-        currentState = currentState,
+        currentState = { mergeSuccessfulFileViewedDelta(currentState(), change, session) },
         pendingLocalReplies = pendingLocalReplies,
         forceRefresh = true
     )
-    if (!refresh.wasLatest) {
-        return FileViewedMutationResult(succeeded = true, refreshApplied = false)
-    }
-    applyState(refresh.state)
     val refreshError = refresh.error
+    if (!session.isLatestFileViewedMutation(change.path, change.generation)) {
+        if (refreshError != null) onSyncError(refreshError)
+        return FileViewedMutationResult(
+            succeeded = true,
+            refreshApplied = false,
+            refreshError = refreshError
+        )
+    }
+    val sourceState = if (refresh.wasLatest && refreshError == null) {
+        refresh.state
+    } else {
+        currentState()
+    }
+    val finalState = mergeSuccessfulFileViewedDelta(sourceState, change, session)
+    applyState(finalState)
+    publishState(finalState)
     if (refreshError != null) {
         onSyncError(refreshError)
-    } else {
-        publishState(refresh.state)
     }
     return FileViewedMutationResult(
         succeeded = true,
-        refreshApplied = refreshError == null,
+        refreshApplied = refresh.wasLatest && refreshError == null,
         refreshError = refreshError
     )
 }

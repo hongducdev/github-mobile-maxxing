@@ -171,6 +171,42 @@ class MobileReviewActionsLayoutTest {
     }
 
     @Test
+    fun reviewModeToolbarDisablesMarkViewedWhileBusy() {
+        fun toolbar(actionBusy: Boolean) = renderScene(height = 220) {
+            ReviewModeFloatingToolbar(
+                hasPrev = true,
+                hasNext = true,
+                isCurrentViewed = false,
+                pendingCount = 0,
+                allFilesViewed = false,
+                canComment = true,
+                actionBusy = actionBusy,
+                onPrev = {},
+                onToggleViewedAndNext = {},
+                onNext = {},
+                onFileComment = {},
+                onOpenSubmitReview = {}
+            )
+        }
+        val busy = toolbar(actionBusy = true)
+        assertTrue(
+            busy.disabledTexts.any { it == "Viewed" },
+            "Mark Viewed must be disabled while a mutation/refresh is in flight: ${busy.disabledTexts}"
+        )
+        assertTrue(
+            busy.disabledDescriptions.any { it == "Previous file" },
+            "Toolbar navigation must be disabled while busy: ${busy.disabledDescriptions}"
+        )
+
+        val idle = toolbar(actionBusy = false)
+        assertTrue(idle.texts.any { it == "Viewed" })
+        assertFalse(
+            idle.disabledTexts.any { it == "Viewed" },
+            "Mark Viewed must be enabled again after busy clears: ${idle.disabledTexts}"
+        )
+    }
+
+    @Test
     fun detailHeaderShowsEditChipOnlyWhenViewerCanUpdateAndGraphQlEnabled() {
         val editable = renderScene(height = 700) {
             Box(modifier = Modifier.fillMaxWidth().padding(16.dp)) {
