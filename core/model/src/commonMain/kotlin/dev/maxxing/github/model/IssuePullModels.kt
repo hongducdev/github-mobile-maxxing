@@ -265,6 +265,12 @@ data class PullReviewThread(
 )
 
 @Serializable
+data class PullReviewThreadResolution(
+    val threadId: String,
+    val isResolved: Boolean
+)
+
+@Serializable
 data class PendingPullReview(
     val id: String,
     val body: String = "",

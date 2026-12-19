@@ -2,6 +2,7 @@ package dev.maxxing.github.app.ui
 
 import dev.maxxing.github.model.DiffHunk
 import dev.maxxing.github.model.PullReviewComment
+import dev.maxxing.github.model.PullReviewThread
 
 internal enum class ComposerMode {
     COMMENT,
@@ -73,3 +74,55 @@ internal data class ReviewCommentComposerState(
         return ReviewCommentComposerState()
     }
 }
+
+/**
+ * Inline reply composer for a published pull request review thread.
+ *
+ * Mirrors [ReviewCommentComposerState]: the body survives a failed submit for retry, while a
+ * successful submit or explicit cancel clears it. Edits and cancel are ignored while submitting.
+ */
+internal data class ReviewThreadReplyState(
+    val threadId: String? = null,
+    val body: String = "",
+    val isSubmitting: Boolean = false,
+    val errorMessage: String? = null
+) {
+    val canSubmit: Boolean get() = threadId != null && body.isNotBlank() && !isSubmitting
+
+    fun open(threadId: String): ReviewThreadReplyState =
+        if (isSubmitting || this.threadId == threadId) this else ReviewThreadReplyState(threadId = threadId)
+
+    fun updateBody(value: String): ReviewThreadReplyState {
+        if (threadId == null || isSubmitting) return this
+        return copy(body = value, errorMessage = null)
+    }
+
+    fun beginSubmit(): ReviewThreadReplyState {
+        if (!canSubmit) return this
+        return copy(isSubmitting = true, errorMessage = null)
+    }
+
+    fun failSubmit(message: String): ReviewThreadReplyState {
+        if (threadId == null) return this
+        return copy(isSubmitting = false, errorMessage = message)
+    }
+
+    fun succeedSubmit(): ReviewThreadReplyState = ReviewThreadReplyState()
+
+    fun cancel(): ReviewThreadReplyState {
+        if (threadId == null || isSubmitting) return this
+        return ReviewThreadReplyState()
+    }
+}
+
+internal data class ReviewThreadActions(
+    val enabled: Boolean,
+    val busyThreadId: String? = null,
+    val globalBusy: Boolean = false,
+    val replyState: ReviewThreadReplyState = ReviewThreadReplyState(),
+    val onReplyClick: (PullReviewThread) -> Unit = {},
+    val onReplyBodyChange: (String) -> Unit = {},
+    val onCancelReply: () -> Unit = {},
+    val onSubmitReply: (PullReviewThread) -> Unit = {},
+    val onToggleResolved: (PullReviewThread) -> Unit = {}
+)

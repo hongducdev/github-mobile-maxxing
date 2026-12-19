@@ -623,6 +623,14 @@ issueDeleteCommentConfirm,String,Are you sure you want to delete this comment by
 issueCommentDeleted,,Deleted comment,コメントを削除しました,评论已删除,評論已刪除
 failedDeleteComment,,Failed to delete comment,コメントの削除に失敗しました,删除评论失败,刪除評論失敗
 editCommentDesc,,Edit comment,コメントを編集,编辑评论,編輯評論
+issueEditContentAction,,Edit title & body,タイトルと本文を編集,编辑标题与正文,編輯標題與內文
+issueEditIssueTitle,,Edit Issue,Issue を編集,编辑 Issue,編輯 Issue
+issueEditPullTitle,,Edit Pull Request,プルリクエストを編集,编辑拉取请求,編輯拉取請求
+issueEditBodyLabel,,Body (Markdown),本文 (Markdown),正文 (Markdown),內文 (Markdown)
+issueUpdatedMessage,,Issue updated,Issue を更新しました,Issue 已更新,Issue 已更新
+pullRequestUpdatedMessage,,Pull request updated,プルリクエストを更新しました,拉取请求已更新,拉取請求已更新
+failedUpdateIssue,,Failed to update issue,Issue の更新に失敗しました,更新 Issue 失败,更新 Issue 失敗
+failedUpdatePullRequest,,Failed to update pull request,プルリクエストの更新に失敗しました,更新拉取请求失败,更新拉取請求失敗
 deleteCommentDesc,,Delete comment,コメントを削除,删除评论,刪除評論
 issueRequestReviewersTitle,,Request Reviewers,レビューを依頼,请求审查,請求審查
 issueUsernameLabel,,GitHub username,GitHub ユーザー名,GitHub 用户名,GitHub 使用者名稱
@@ -1108,6 +1116,15 @@ reviewModeSyncError,,Failed to sync review state,レビュー進捗の同期に�
 reviewModePendingSaveError,,Failed to save pending comment,保留中コメントの保存に失敗しました,保存待处理评论失败,儲存待處理評論失敗
 reviewModePendingDeleteError,,Failed to delete pending comment,保留中コメントの削除に失敗しました,删除待处理评论失败,刪除待處理評論失敗
 reviewModePendingDiscardError,,Failed to discard pending review,保留中レビューの破棄に失敗しました,丢弃待处理审查失败,丟棄待處理審查失敗
+reviewModeReplyAction,,Reply,返信,回复,回覆
+reviewModeReplyTitle,,Reply to thread,スレッドに返信,回复讨论,回覆討論
+reviewModeResolveAction,,Resolve,解決,解决,解決
+reviewModeUnresolveAction,,Unresolve,解決を取り消す,取消解决,取消解決
+reviewModeReplyFailed,,Failed to reply,返信に失敗しました,回复失败,回覆失敗
+reviewModeThreadUpdateFailed,,Failed to update thread,スレッドの更新に失敗しました,更新讨论失败,更新討論失敗
+reviewModeReplyPosted,,Reply posted,返信しました,已回复,已回覆
+reviewModeThreadResolved,,Thread resolved,スレッドを解決しました,已解决讨论,已解決討論
+reviewModeThreadUnresolved,,Thread unresolved,解決を取り消しました,已取消解决,已取消解決
 reviewModeRenamedFrom,String,Renamed from {0},変更前: {0},重命名自 {0},重新命名自 {0}
 reviewModeSmartOrderNote,,Generated & deleted files placed at the end,自動生成・削除ファイルは末尾に配置されています,自动生成和已删除文件已置于末尾,自動生成和已刪除檔案已置於末尾
 reviewModeDiffCommentCount,Int,{0} comments,{0} 件のコメント,{0} 条评论,{0} 條評論

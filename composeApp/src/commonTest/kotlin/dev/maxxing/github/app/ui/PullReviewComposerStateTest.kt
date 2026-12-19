@@ -159,4 +159,38 @@ class PullReviewComposerStateTest {
         assertEquals("First attempt, revised", edited.draft?.commentBody)
         assertEquals(draft.target, edited.draft?.target)
     }
+
+    @Test
+    fun threadReplyComposerRetainsBodyAcrossFailureAndClearsOnSuccess() {
+        val opened = ReviewThreadReplyState().open("PRRT_1")
+        assertEquals("PRRT_1", opened.threadId)
+        assertFalse(opened.canSubmit)
+        val submitting = opened.updateBody("  Fixed typo  ").beginSubmit()
+        assertTrue(submitting.isSubmitting)
+        assertFalse(submitting.canSubmit)
+        assertEquals(submitting, submitting.updateBody("Changed"))
+        assertEquals(submitting, submitting.cancel())
+        assertEquals(submitting, submitting.open("PRRT_2"))
+        val failed = submitting.failSubmit("Network error")
+        assertFalse(failed.isSubmitting)
+        assertEquals("  Fixed typo  ", failed.body)
+        assertEquals("Network error", failed.errorMessage)
+        val edited = failed.updateBody("  Fixed typo, retry  ")
+        assertNull(edited.errorMessage)
+        assertEquals("PRRT_1", edited.threadId)
+        assertEquals(ReviewThreadReplyState(), edited.beginSubmit().succeedSubmit())
+    }
+
+    @Test
+    fun threadReplyComposerSwitchesThreadsAndDisallowsBlankSubmit() {
+        val opened = ReviewThreadReplyState().open("PRRT_1").updateBody("First thread reply")
+        val switched = opened.open("PRRT_2")
+        assertEquals("PRRT_2", switched.threadId)
+        assertEquals("", switched.body)
+        assertEquals(opened, opened.open("PRRT_1"))
+        val blank = ReviewThreadReplyState().open("PRRT_1").updateBody("   ")
+        assertFalse(blank.canSubmit)
+        assertEquals(blank, blank.beginSubmit())
+        assertEquals(ReviewThreadReplyState(), opened.cancel())
+    }
 }

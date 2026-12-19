@@ -25,6 +25,7 @@ import dev.maxxing.github.model.PendingPullReview
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
 import dev.maxxing.github.model.PullReviewThread
+import dev.maxxing.github.model.PullReviewThreadResolution
 import dev.maxxing.github.model.ReactionSummary
 import dev.maxxing.github.model.RepoDetail
 import dev.maxxing.github.model.RepoPage
@@ -823,6 +824,119 @@ class GitHubGraphQlService(
             pendingReview = pendingReview,
             threads = threads
         )
+    }
+
+    suspend fun addPullRequestReviewThreadReply(
+        threadId: String,
+        body: String
+    ): PullReviewComment {
+        val mutation = """
+            mutation(${"$"}threadId: ID!, ${"$"}body: String!) {
+              addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: ${"$"}threadId, body: ${"$"}body }) {
+                comment {
+                  id
+                  path
+                  line
+                  originalLine
+                  startLine
+                  subjectType
+                  body
+                  createdAt
+                  state
+                  viewerCanUpdate
+                  viewerCanDelete
+                  author { login avatarUrl url }
+                  pullRequestReview { id state }
+                }
+              }
+            }
+        """.trimIndent()
+        val data = executeMutation(mutation, mapOf("threadId" to threadId, "body" to body))
+        val commentObj = data.obj("addPullRequestReviewThreadReply")?.obj("comment")
+            ?: throw GitHubApiException(422, "Failed to reply to review thread", isSyntheticStatus = true)
+        val commentState = commentObj.str("state")?.uppercase()
+        val reviewState = commentObj.obj("pullRequestReview")?.str("state")?.uppercase()
+        return PullReviewComment(
+            id = commentObj.str("id") ?: "",
+            path = commentObj.str("path") ?: "",
+            line = commentObj.int("line"),
+            originalLine = commentObj.int("originalLine"),
+            startLine = commentObj.int("startLine"),
+            subjectType = commentObj.str("subjectType") ?: "LINE",
+            body = commentObj.str("body") ?: body,
+            author = parseUser(commentObj.obj("author")),
+            createdAt = commentObj.str("createdAt") ?: "",
+            isPending = commentState == "PENDING" || reviewState == "PENDING",
+            viewerCanUpdate = commentObj.bool("viewerCanUpdate") ?: false,
+            viewerCanDelete = commentObj.bool("viewerCanDelete") ?: false
+        )
+    }
+
+    suspend fun resolveReviewThread(threadId: String): PullReviewThreadResolution =
+        setReviewThreadResolved(threadId, resolved = true)
+
+    suspend fun unresolveReviewThread(threadId: String): PullReviewThreadResolution =
+        setReviewThreadResolved(threadId, resolved = false)
+
+    private suspend fun setReviewThreadResolved(
+        threadId: String,
+        resolved: Boolean
+    ): PullReviewThreadResolution {
+        val op = if (resolved) "resolveReviewThread" else "unresolveReviewThread"
+        val mutation = """
+            mutation(${"$"}threadId: ID!) {
+              $op(input: { threadId: ${"$"}threadId }) {
+                thread { id isResolved }
+              }
+            }
+        """.trimIndent()
+        val data = executeMutation(mutation, mapOf("threadId" to threadId))
+        val threadObj = data.obj(op)?.obj("thread")
+            ?: throw GitHubApiException(422, "Failed to update review thread", isSyntheticStatus = true)
+        return PullReviewThreadResolution(
+            threadId = threadObj.str("id") ?: threadId,
+            isResolved = threadObj.bool("isResolved") ?: resolved
+        )
+    }
+
+    suspend fun updateIssueOrPullContent(
+        nodeId: String,
+        kind: IssueOrPullKind,
+        title: String,
+        body: String
+    ) {
+        if (title.isBlank()) {
+            throw GitHubApiException(422, "Title cannot be blank", isSyntheticStatus = true)
+        }
+        if (kind == IssueOrPullKind.PULL_REQUEST) {
+            val mutation = """
+                mutation(${"$"}pullRequestId: ID!, ${"$"}title: String!, ${"$"}body: String) {
+                  updatePullRequest(input: { pullRequestId: ${"$"}pullRequestId, title: ${"$"}title, body: ${"$"}body }) {
+                    pullRequest { id title body updatedAt }
+                  }
+                }
+            """.trimIndent()
+            val data = executeMutation(
+                mutation,
+                mapOf("pullRequestId" to nodeId, "title" to title, "body" to body)
+            )
+            data.obj("updatePullRequest")?.obj("pullRequest")
+                ?: throw GitHubApiException(422, "Failed to update pull request", isSyntheticStatus = true)
+        } else {
+            val mutation = """
+                mutation(${"$"}id: ID!, ${"$"}title: String!, ${"$"}body: String) {
+                  updateIssue(input: { id: ${"$"}id, title: ${"$"}title, body: ${"$"}body }) {
+                    issue { id title body updatedAt }
+                  }
+                }
+            """.trimIndent()
+            val data = executeMutation(
+                mutation,
+                mapOf("id" to nodeId, "title" to title, "body" to body)
+            )
+            data.obj("updateIssue")?.obj("issue")
+                ?: throw GitHubApiException(422, "Failed to update issue", isSyntheticStatus = true)
+        }
     }
 
     suspend fun markFileAsViewed(pullRequestId: String, path: String) {

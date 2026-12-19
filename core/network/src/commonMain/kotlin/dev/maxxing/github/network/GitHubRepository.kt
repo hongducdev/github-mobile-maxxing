@@ -37,6 +37,7 @@ import dev.maxxing.github.model.ProviderType
 import dev.maxxing.github.model.PullFileChange
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
+import dev.maxxing.github.model.PullReviewThreadResolution
 import dev.maxxing.github.model.RateLimitInfo
 import dev.maxxing.github.model.ReleaseSummary
 import dev.maxxing.github.model.RepoDetail
@@ -1099,6 +1100,52 @@ class GitHubRepository(
         pullReviewSyncCache.invalidate(issuePullKey(owner, repo, number))
     }
 
+    suspend fun replyToPullReviewThread(
+        owner: String,
+        repo: String,
+        number: Int,
+        threadId: String,
+        body: String
+    ): Result<PullReviewComment> = runMutationCancellable {
+        val comment = when (activeProviderType()) {
+            ProviderType.GITHUB -> graphQlService.addPullRequestReviewThreadReply(threadId, body)
+            ProviderType.FORGEJO_GITEA, ProviderType.LOCAL ->
+                throw GitHubApiException(501, "Review thread replies are not supported for this provider", isSyntheticStatus = true)
+        }
+        pullReviewSyncCache.invalidate(issuePullKey(owner, repo, number))
+        comment
+    }
+
+    suspend fun resolvePullReviewThread(
+        owner: String,
+        repo: String,
+        number: Int,
+        threadId: String
+    ): Result<PullReviewThreadResolution> = runMutationCancellable {
+        val resolution = when (activeProviderType()) {
+            ProviderType.GITHUB -> graphQlService.resolveReviewThread(threadId)
+            ProviderType.FORGEJO_GITEA, ProviderType.LOCAL ->
+                throw GitHubApiException(501, "Review thread resolution is not supported for this provider", isSyntheticStatus = true)
+        }
+        pullReviewSyncCache.invalidate(issuePullKey(owner, repo, number))
+        resolution
+    }
+
+    suspend fun unresolvePullReviewThread(
+        owner: String,
+        repo: String,
+        number: Int,
+        threadId: String
+    ): Result<PullReviewThreadResolution> = runMutationCancellable {
+        val resolution = when (activeProviderType()) {
+            ProviderType.GITHUB -> graphQlService.unresolveReviewThread(threadId)
+            ProviderType.FORGEJO_GITEA, ProviderType.LOCAL ->
+                throw GitHubApiException(501, "Review thread resolution is not supported for this provider", isSyntheticStatus = true)
+        }
+        pullReviewSyncCache.invalidate(issuePullKey(owner, repo, number))
+        resolution
+    }
+
     suspend fun prefetchIssueOrPull(owner: String, repo: String, number: Int) {
         val detail = getIssueOrPullDetail(owner, repo, number, forceRefresh = false).getOrNull() ?: return
         if (
@@ -2085,6 +2132,26 @@ class GitHubRepository(
         if (milestoneNumber != null || clearMilestone) {
             repoMilestonesCache.invalidateWhere { it.owner == key.owner && it.repo == key.repo }
         }
+    }
+
+    suspend fun updateIssueOrPullContent(
+        owner: String,
+        repo: String,
+        number: Int,
+        nodeId: String,
+        kind: IssueOrPullKind,
+        title: String,
+        body: String
+    ): Result<Unit> = runMutationCancellable {
+        when (activeProviderType()) {
+            ProviderType.GITHUB -> graphQlService.updateIssueOrPullContent(nodeId, kind, title, body)
+            ProviderType.FORGEJO_GITEA, ProviderType.LOCAL ->
+                throw GitHubApiException(501, "Issue and pull request content edit is not supported for this provider", isSyntheticStatus = true)
+        }
+        val key = repoKey(owner, repo)
+        issueDetailCache.invalidate(issuePullKey(owner, repo, number))
+        myIssuesCache.clear()
+        repoIssuesCache.invalidateWhere { it.owner == key.owner && it.repo == key.repo }
     }
 
     fun peekRepoCommits(owner: String, repo: String, ref: String? = null, path: String = ""): List<CommitSummary>? =

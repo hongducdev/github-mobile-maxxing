@@ -393,9 +393,11 @@ failedRerunWorkflow	重新运行工作流失败
 failedUpdateAssignees	更新指派失败
 failedUpdateComment	更新评论失败
 failedUpdateDraftState	更新草稿状态失败
+failedUpdateIssue	更新 Issue 失败
 failedUpdateLabel	更新标签失败
 failedUpdateLabels	更新标签失败
 failedUpdateMilestone	更新里程碑失败
+failedUpdatePullRequest	更新拉取请求失败
 fallbackFontDesc	用于中文 / CJK 以及主字体缺失的字形
 fallbackFontLabel	备用字体
 fallbackFontRequiresAndroid10	需要 Android 10 或更高版本
@@ -540,7 +542,11 @@ issueDetailTabChecks	检查
 issueDetailTabFiles	文件
 issueDraftNoticeBody	在标记为可审查之前无法合并。
 issueDraftNoticeTitle	此拉取请求仍是草稿
+issueEditBodyLabel	正文 (Markdown)
 issueEditCommentTitle	编辑评论
+issueEditContentAction	编辑标题与正文
+issueEditIssueTitle	编辑 Issue
+issueEditPullTitle	编辑拉取请求
 issueLabelsCount	标签 (7301)
 issueLabelsUpdated	标签已更新
 issueLoadingChecks	正在加载 CI 检查结果...
@@ -585,6 +591,7 @@ issueSelectMilestoneTitle	选择里程碑
 issueStateUpdateFailed	更新状态失败
 issueSubmitAction	提交
 issueSubmitReviewTitle	提交 PR 审查
+issueUpdatedMessage	Issue 已更新
 issueUsernameLabel	GitHub 用户名
 issuesAndPrsTitle	Issue 与 PR
 jobLogsErrorHttp	日志不可用（HTTP 7301）。请检查 repo 权限范围以及日志是否已过期。
@@ -767,6 +774,7 @@ providerLocal	本地
 providerOthers	其他
 providerUnsupportedFeature	zqa1 在此服务提供方不可用。
 publicRepo	公开仓库
+pullRequestUpdatedMessage	拉取请求已更新
 reactedDesc	已回应
 reactionConfused	困惑
 reactionEyes	关注
@@ -966,6 +974,11 @@ reviewModePendingUpdated	已更新待处理评论
 reviewModePostSingleAction	发表单条评论
 reviewModePrevFileDesc	上一个文件
 reviewModeRenamedFrom	重命名自 zqa1
+reviewModeReplyAction	回复
+reviewModeReplyFailed	回复失败
+reviewModeReplyPosted	已回复
+reviewModeReplyTitle	回复讨论
+reviewModeResolveAction	解决
 reviewModeResolvedBadge	已解决
 reviewModeSaveEditAction	更新评论
 reviewModeShowDiffAction	显示差异
@@ -978,8 +991,12 @@ reviewModeSuggestedCodeLabel	建议代码
 reviewModeSuggestionMode	修改建议
 reviewModeSuggestionNoteLabel	说明（可选）
 reviewModeSyncError	同步审查进度失败
+reviewModeThreadResolved	已解决讨论
+reviewModeThreadUnresolved	已取消解决
+reviewModeThreadUpdateFailed	更新讨论失败
 reviewModeTitle	审查模式
 reviewModeUnmarkViewed	取消已查看
+reviewModeUnresolveAction	取消解决
 reviewModeUnviewedBadge	未查看
 reviewModeViewedBadge	已查看
 reviewModeViewedCounter	已查看 7301/7302

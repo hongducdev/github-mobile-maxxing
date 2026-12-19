@@ -393,9 +393,11 @@ failedRerunWorkflow	Failed to re-run workflow
 failedUpdateAssignees	Failed to update assignees
 failedUpdateComment	Failed to update comment
 failedUpdateDraftState	Failed to update draft state
+failedUpdateIssue	Failed to update issue
 failedUpdateLabel	Failed to update label
 failedUpdateLabels	Failed to update labels
 failedUpdateMilestone	Failed to update milestone
+failedUpdatePullRequest	Failed to update pull request
 fallbackFontDesc	Used for Japanese / CJK and glyphs missing in primary
 fallbackFontLabel	Fallback Font
 fallbackFontRequiresAndroid10	Requires Android 10 or later
@@ -540,7 +542,11 @@ issueDetailTabChecks	Checks
 issueDetailTabFiles	Files
 issueDraftNoticeBody	Merging is blocked until it is marked ready for review.
 issueDraftNoticeTitle	This pull request is still a draft
+issueEditBodyLabel	Body (Markdown)
 issueEditCommentTitle	Edit Comment
+issueEditContentAction	Edit title & body
+issueEditIssueTitle	Edit Issue
+issueEditPullTitle	Edit Pull Request
 issueLabelsCount	Labels (7301)
 issueLabelsUpdated	Updated labels
 issueLoadingChecks	Loading CI check runs...
@@ -585,6 +591,7 @@ issueSelectMilestoneTitle	Select Milestone
 issueStateUpdateFailed	Failed to update state
 issueSubmitAction	Submit
 issueSubmitReviewTitle	Submit PR Review
+issueUpdatedMessage	Issue updated
 issueUsernameLabel	GitHub username
 issuesAndPrsTitle	Issues & PRs
 jobLogsErrorHttp	Logs unavailable (HTTP 7301). Check the repo scope and whether the logs have expired.
@@ -767,6 +774,7 @@ providerLocal	Local
 providerOthers	Others
 providerUnsupportedFeature	zqa1 is not available for this provider.
 publicRepo	Public repository
+pullRequestUpdatedMessage	Pull request updated
 reactedDesc	Reacted
 reactionConfused	confused
 reactionEyes	eyes
@@ -966,6 +974,11 @@ reviewModePendingUpdated	Updated pending comment
 reviewModePostSingleAction	Post single comment
 reviewModePrevFileDesc	Previous file
 reviewModeRenamedFrom	Renamed from zqa1
+reviewModeReplyAction	Reply
+reviewModeReplyFailed	Failed to reply
+reviewModeReplyPosted	Reply posted
+reviewModeReplyTitle	Reply to thread
+reviewModeResolveAction	Resolve
 reviewModeResolvedBadge	Resolved
 reviewModeSaveEditAction	Update comment
 reviewModeShowDiffAction	Show diff
@@ -978,8 +991,12 @@ reviewModeSuggestedCodeLabel	Suggested code
 reviewModeSuggestionMode	Suggestion
 reviewModeSuggestionNoteLabel	Explanation (optional)
 reviewModeSyncError	Failed to sync review state
+reviewModeThreadResolved	Thread resolved
+reviewModeThreadUnresolved	Thread unresolved
+reviewModeThreadUpdateFailed	Failed to update thread
 reviewModeTitle	Review Mode
 reviewModeUnmarkViewed	Unmark
+reviewModeUnresolveAction	Unresolve
 reviewModeUnviewedBadge	Unviewed
 reviewModeViewedBadge	Viewed
 reviewModeViewedCounter	Viewed 7301/7302

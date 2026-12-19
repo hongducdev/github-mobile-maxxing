@@ -369,6 +369,11 @@ private fun IssuePullDetailPaneContent(
     // switching to another issue/PR drops drafts, while hintTitle updates keep them intact.
     var showCommentDialog by remember(targetKey) { mutableStateOf(false) }
     var commentDraft by remember(targetKey) { mutableStateOf("") }
+    var showEditContentDialog by remember(targetKey) { mutableStateOf(false) }
+    var editContentTitle by remember(targetKey) { mutableStateOf("") }
+    var editContentBody by remember(targetKey) { mutableStateOf("") }
+    var editContentError by remember(targetKey) { mutableStateOf<String?>(null) }
+    var editContentSubmitting by remember(targetKey) { mutableStateOf(false) }
     var showReviewDialog by remember(targetKey) { mutableStateOf(false) }
     var reviewBody by remember(targetKey) { mutableStateOf("") }
     var reviewEvent by remember(targetKey) { mutableStateOf(ReviewEvent.APPROVE) }
@@ -860,7 +865,15 @@ private fun IssuePullDetailPaneContent(
                                         }
                                     },
                                     onToggleDraft = toggleDraft,
-                                    supportsDraftToggle = capabilities.supportsDraftToggle
+                                    supportsDraftToggle = capabilities.supportsDraftToggle,
+                                    onEditContent = if (item.viewerCanUpdate && capabilities.supportsGraphQl) {
+                                        {
+                                            editContentTitle = item.title
+                                            editContentBody = item.body
+                                            editContentError = null
+                                            showEditContentDialog = true
+                                        }
+                                    } else null
                                 )
                             }
 
@@ -1552,6 +1565,7 @@ private fun IssuePullDetailPaneContent(
         val canInlineComment = !detail?.headRefOid.isNullOrBlank()
         val hasDialogAbove = showCommentDialog ||
             showReviewDialog ||
+            showEditContentDialog ||
             pendingDiffCommentTarget != null ||
             editingComment != null ||
             deletingComment != null ||
@@ -1698,6 +1712,86 @@ private fun IssuePullDetailPaneContent(
                         labelProvider = { strings.reviewEventLabel(it) }
                     )
                 }
+            }
+        )
+    }
+
+    val editContentItem = detail
+    if (showEditContentDialog && editContentItem != null) {
+        val isPrKind = editContentItem.kind == IssueOrPullKind.PULL_REQUEST
+        MaxxingFullScreenEditorScaffold(
+            title = if (isPrKind) strings.issueEditPullTitle else strings.issueEditIssueTitle,
+            subtitle = "${editContentItem.repoFullName} #${editContentItem.number}",
+            saveLabel = strings.save,
+            canSave = editContentTitle.isNotBlank() && !editContentSubmitting && !attachmentController.isUploading,
+            isSubmitting = editContentSubmitting,
+            errorMsg = editContentError,
+            bodyValue = editContentBody,
+            onBodyChange = {
+                editContentBody = it
+                editContentError = null
+            },
+            bodyLabel = strings.issueEditBodyLabel,
+            supportsMarkdownPreview = true,
+            onAttachMedia = {
+                attachmentController.attach { snippet ->
+                    editContentBody = appendAttachmentMarkdown(editContentBody, snippet)
+                }
+            },
+            isAttachingMedia = attachmentController.isUploading,
+            onDismiss = {
+                if (!editContentSubmitting) {
+                    showEditContentDialog = false
+                    editContentError = null
+                }
+            },
+            onSave = {
+                val title = editContentTitle.trim()
+                val body = editContentBody
+                if (title.isBlank()) return@MaxxingFullScreenEditorScaffold
+                scope.launch {
+                    editContentSubmitting = true
+                    editContentError = null
+                    container.repository.updateIssueOrPullContent(
+                        owner = target.owner,
+                        repo = target.repo,
+                        number = target.number,
+                        nodeId = editContentItem.id,
+                        kind = editContentItem.kind,
+                        title = title,
+                        body = body
+                    ).onSuccess {
+                        editContentSubmitting = false
+                        showEditContentDialog = false
+                        detail = detail?.copy(title = title, body = body)
+                        onMessage(
+                            if (isPrKind) strings.pullRequestUpdatedMessage
+                            else strings.issueUpdatedMessage
+                        )
+                        loadDetail(forceRefresh = true)
+                    }.onFailure { err ->
+                        editContentSubmitting = false
+                        val msg = strings.errorMessage(
+                            err,
+                            if (isPrKind) strings.failedUpdatePullRequest else strings.failedUpdateIssue
+                        )
+                        editContentError = msg
+                        onMessage(msg)
+                    }
+                }
+            },
+            headerContent = {
+                OutlinedTextField(
+                    value = editContentTitle,
+                    onValueChange = {
+                        editContentTitle = it
+                        editContentError = null
+                    },
+                    enabled = !editContentSubmitting,
+                    label = { Text(strings.repoIssueTitleLabel) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
             }
         )
     }
@@ -2681,7 +2775,8 @@ internal fun DetailHeaderCard(
     onEditMilestone: () -> Unit,
     onRequestReviewers: () -> Unit,
     onToggleDraft: () -> Unit,
-    supportsDraftToggle: Boolean = true
+    supportsDraftToggle: Boolean = true,
+    onEditContent: (() -> Unit)? = null
 ) {
     val strings = appStrings()
     val graphitePalette = LocalGraphitePalette.current
@@ -2839,11 +2934,18 @@ internal fun DetailHeaderCard(
             val canAccessPrMeta = item.kind == IssueOrPullKind.PULL_REQUEST &&
                 item.state == IssueOrPullState.OPEN &&
                 (item.viewerCanEditMetadata || item.viewerCanUpdate)
-            if (item.viewerCanEditMetadata || canAccessPrMeta) {
+            if (item.viewerCanEditMetadata || canAccessPrMeta || onEditContent != null) {
                 FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
+                    if (onEditContent != null) {
+                        AssistChip(
+                            onClick = onEditContent,
+                            leadingIcon = { Icon(Lucide.Pencil, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                            label = { Text(strings.issueEditContentAction) }
+                        )
+                    }
                     if (item.viewerCanEditMetadata) {
                         AssistChip(
                             onClick = onEditLabels,
