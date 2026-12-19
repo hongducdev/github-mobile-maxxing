@@ -154,8 +154,22 @@ class UserProfileTest {
                     status = HttpStatusCode.OK,
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
-                "/users/alice/orgs" -> respond(
-                    content = """[{"login":"my-org","avatar_url":"https://a","description":"Org desc"}]""",
+                "/graphql" -> respond(
+                    content = """
+                        {
+                          "data": {
+                            "user": {
+                              "organizations": {
+                                "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                "nodes": [
+                                  { "login": "my-org", "avatarUrl": "https://a", "description": "Org desc" },
+                                  { "login": "second-org", "avatarUrl": "https://b", "description": null }
+                                ]
+                              }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
                     status = HttpStatusCode.OK,
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
@@ -192,7 +206,10 @@ class UserProfileTest {
 
         assertEquals("alice/demo", repo.getUserRepositories("alice", isOrganization = false).getOrThrow()[0].fullName)
         assertEquals("my-org/org-sdk", repo.getUserRepositories("my-org", isOrganization = true).getOrThrow()[0].fullName)
-        assertEquals("my-org", repo.getUserOrganizations("alice").getOrThrow()[0].login)
+        assertEquals(
+            listOf("my-org", "second-org"),
+            repo.getUserOrganizations("alice").getOrThrow().map { it.login }
+        )
         assertEquals("bob", repo.getUserFollowers("alice").getOrThrow()[0].login)
         assertEquals("carol", repo.getUserFollowing("alice").getOrThrow()[0].login)
     }

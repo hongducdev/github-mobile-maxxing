@@ -475,7 +475,6 @@ class RepoOpsAndMetadataTest {
         assertTrue(rest.fetchStarredRepositoriesRest().isEmpty())
         assertTrue(rest.fetchUserRepositories("octo").isEmpty())
         assertTrue(rest.fetchUserStarredRepositories("octo").isEmpty())
-        assertTrue(rest.fetchUserOrganizations("octo").isEmpty())
         assertTrue(rest.fetchUserFollowers("octo").isEmpty())
         assertTrue(rest.fetchUserFollowing("octo").isEmpty())
         assertTrue(rest.fetchReceivedEvents("octo").isEmpty())

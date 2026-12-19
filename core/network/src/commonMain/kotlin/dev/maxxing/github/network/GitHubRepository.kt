@@ -1694,7 +1694,7 @@ class GitHubRepository(
         forceRefresh = forceRefresh
     ) {
         when (activeProviderType()) {
-            ProviderType.GITHUB -> restService.fetchUserOrganizations(login)
+            ProviderType.GITHUB -> graphQlService.fetchUserOrganizations(login)
             ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserOrganizations(activeForgejoApiBaseUrl(), login)
             ProviderType.LOCAL -> emptyList()
         }

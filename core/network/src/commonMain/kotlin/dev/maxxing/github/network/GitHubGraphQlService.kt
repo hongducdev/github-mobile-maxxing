@@ -20,6 +20,7 @@ import dev.maxxing.github.model.IssueStateFilter
 import dev.maxxing.github.model.LabelTag
 import dev.maxxing.github.model.MergeMethod
 import dev.maxxing.github.model.MilestoneSummary
+import dev.maxxing.github.model.OrganizationSummary
 import dev.maxxing.github.model.PendingPullReview
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
@@ -1360,6 +1361,56 @@ class GitHubGraphQlService(
         return ContributionCalendar(totalContributions = total, weeks = weeks)
     }
 
+    suspend fun fetchUserOrganizations(login: String): List<OrganizationSummary> {
+        val organizations = mutableListOf<OrganizationSummary>()
+        val seenLogins = mutableSetOf<String>()
+        val seenCursors = mutableSetOf<String>()
+        var nextCursor: String? = null
+        var pagesFetched = 0
+
+        while (pagesFetched < MAX_USER_ORGS_PAGES) {
+            if (nextCursor != null && !seenCursors.add(nextCursor)) break
+            val data = executeJson(
+                query = """
+                    query(${'$'}login: String!, ${'$'}after: String) {
+                      user(login: ${'$'}login) {
+                        organizations(first: $USER_ORGS_PAGE_SIZE, after: ${'$'}after) {
+                          pageInfo { hasNextPage endCursor }
+                          nodes { login avatarUrl description }
+                        }
+                      }
+                    }
+                """.trimIndent(),
+                variables = buildJsonObject {
+                    put("login", login)
+                    nextCursor?.let { put("after", it) }
+                }
+            )
+            // GitHub returns HTTP 200 with a GraphQL error and null `user` for unknown logins.
+            val userObj = data.obj("user")
+                ?: throw GitHubApiException(404, "Organizations not found for @$login", isSyntheticStatus = true)
+            val connection = userObj.obj("organizations")
+            connection?.arr("nodes").orEmpty().forEach { el ->
+                val node = el as? JsonObject ?: return@forEach
+                val orgLogin = node.str("login")?.takeIf { it.isNotBlank() } ?: return@forEach
+                if (seenLogins.add(orgLogin.lowercase())) {
+                    organizations += OrganizationSummary(
+                        login = orgLogin,
+                        avatarUrl = node.str("avatarUrl") ?: "",
+                        description = node.str("description")
+                    )
+                }
+            }
+            pagesFetched++
+            val pageInfo = connection?.obj("pageInfo")
+            val hasNext = pageInfo?.bool("hasNextPage") == true
+            val endCursor = pageInfo?.str("endCursor")?.takeIf { it.isNotBlank() }
+            if (!hasNext || endCursor == null) break
+            nextCursor = endCursor
+        }
+        return organizations
+    }
+
     private fun parseContributionLevel(raw: String?): Int = when (raw?.uppercase()) {
         "FIRST_QUARTILE" -> 1
         "SECOND_QUARTILE" -> 2
@@ -1802,6 +1853,8 @@ class GitHubGraphQlService(
         private const val MAX_REVIEW_FILES_PAGES = 30
         internal const val STARRED_REPOS_PAGE_SIZE = 50
         internal const val MAX_STARRED_REPOS_PAGES = 30
+        private const val USER_ORGS_PAGE_SIZE = 100
+        private const val MAX_USER_ORGS_PAGES = 30
         private val TRIAGE_OR_HIGHER_PERMS = setOf("ADMIN", "MAINTAIN", "WRITE", "TRIAGE")
         private val WRITE_OR_HIGHER_PERMS = setOf("ADMIN", "MAINTAIN", "WRITE")
         private val VALID_REACTION_CONTENTS = setOf(
