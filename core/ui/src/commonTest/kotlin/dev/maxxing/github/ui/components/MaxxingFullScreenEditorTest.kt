@@ -1,9 +1,12 @@
 package dev.maxxing.github.ui.components
 
+import androidx.compose.ui.unit.dp
 import dev.maxxing.github.ui.i18n.EnglishStrings
 import dev.maxxing.github.ui.i18n.JapaneseStrings
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class MaxxingFullScreenEditorTest {
     @Test
@@ -34,5 +37,13 @@ class MaxxingFullScreenEditorTest {
         assertEquals("Repro steps\n\n$image", appendAttachmentMarkdown("Repro steps\n\n", image))
         assertEquals("Repro\n\n$image\n\n$video", appendAttachmentMarkdown("Repro\n\n$image", video))
         assertEquals("Repro steps", appendAttachmentMarkdown("Repro steps", " \n "))
+    }
+
+    @Test
+    fun editorHeaderUsesCompactPreviewOnlyOnNarrowPhones() {
+        assertTrue(editorHeaderUsesCompactPreview(360.dp))
+        assertTrue(editorHeaderUsesCompactPreview(399.dp))
+        assertFalse(editorHeaderUsesCompactPreview(400.dp))
+        assertFalse(editorHeaderUsesCompactPreview(480.dp))
     }
 }

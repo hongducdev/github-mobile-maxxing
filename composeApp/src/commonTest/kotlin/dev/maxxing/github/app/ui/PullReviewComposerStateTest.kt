@@ -193,4 +193,41 @@ class PullReviewComposerStateTest {
         assertEquals(blank, blank.beginSubmit())
         assertEquals(ReviewThreadReplyState(), opened.cancel())
     }
+
+    @Test
+    fun threadReplyComposerRejectsBlankThreadIds() {
+        val initial = ReviewThreadReplyState()
+        assertEquals(initial, initial.open(""))
+        assertEquals(initial, initial.open("   "))
+        assertFalse(ReviewThreadReplyState(threadId = "  ").canSubmit)
+        assertFalse(ReviewThreadReplyState(threadId = "PRRT_1").updateBody("   ").canSubmit)
+        val blankState = ReviewThreadReplyState(threadId = "  ").updateBody("ignored")
+        assertEquals("  ", blankState.threadId)
+        assertEquals("", blankState.body)
+    }
+
+    @Test
+    fun reviewModeBackCancelsOpenReplyComposerAndIgnoresSubmitting() {
+        assertEquals(
+            ReviewModeBackAction.DISMISS,
+            reviewModeBackAction(hasBlockingOverlay = false, replyState = ReviewThreadReplyState())
+        )
+        assertEquals(
+            ReviewModeBackAction.NONE,
+            reviewModeBackAction(hasBlockingOverlay = true, replyState = ReviewThreadReplyState())
+        )
+        val open = ReviewThreadReplyState().open("PRRT_1").updateBody("Draft reply")
+        assertEquals(
+            ReviewModeBackAction.CANCEL_REPLY,
+            reviewModeBackAction(hasBlockingOverlay = false, replyState = open)
+        )
+        val submitting = open.beginSubmit()
+        assertEquals(
+            ReviewModeBackAction.NONE,
+            reviewModeBackAction(hasBlockingOverlay = false, replyState = submitting)
+        )
+        assertEquals(open.body, submitting.body)
+        assertTrue(submitting.cancel().isSubmitting)
+        assertEquals(submitting, submitting.cancel())
+    }
 }

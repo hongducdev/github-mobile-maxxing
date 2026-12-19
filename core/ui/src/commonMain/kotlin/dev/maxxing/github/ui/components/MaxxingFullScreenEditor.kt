@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -38,6 +39,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.ChevronDown
 import com.composables.icons.lucide.ChevronUp
@@ -53,6 +55,14 @@ data class EditorTextMetrics(
     val lines: Int,
     val characters: Int
 )
+
+private val CompactEditorHeaderMaxWidth = 400.dp
+
+/**
+ * On narrow phones the full-screen editor header shows Preview/Write as an icon-only action so
+ * the title and subtitle keep enough width; wider layouts keep the labeled text button.
+ */
+fun editorHeaderUsesCompactPreview(maxWidth: Dp): Boolean = maxWidth < CompactEditorHeaderMaxWidth
 
 fun measureEditorText(text: String): EditorTextMetrics {
     if (text.isEmpty()) return EditorTextMetrics(lines = 0, characters = 0)
@@ -126,55 +136,118 @@ fun MaxxingFullScreenEditorScaffold(
             color = MaterialTheme.colorScheme.surface,
             modifier = Modifier.fillMaxSize().imePadding()
         ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val compactHeader = editorHeaderUsesCompactPreview(maxWidth)
         Column(modifier = Modifier.fillMaxSize()) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        IconButton(enabled = !isSubmitting, onClick = onDismiss) {
-                            Icon(Lucide.X, contentDescription = strings.closeEditor)
-                        }
-                        Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
-                            Text(
-                                text = title,
-                                style = MaterialTheme.typography.titleMedium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            if (!subtitle.isNullOrBlank()) {
+                    val previewLabel = if (isPreviewMode) strings.writeMode else strings.previewMode
+                    val previewIcon = if (isPreviewMode) Lucide.Pencil else Lucide.Eye
+                    if (compactHeader) {
+                        // Two compact rows keep long titles/subtitles fully readable on narrow phones:
+                        // close + title on the first row, preview + save on the second.
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, end = 8.dp, top = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(enabled = !isSubmitting, onClick = onDismiss) {
+                                Icon(Lucide.X, contentDescription = strings.closeEditor)
+                            }
+                            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
                                 Text(
-                                    text = subtitle,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    text = title,
+                                    style = MaterialTheme.typography.titleMedium,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
                                 )
+                                if (!subtitle.isNullOrBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
-                        if (supportsMarkdownPreview) {
-                            TextButton(
-                                enabled = !isSubmitting,
-                                onClick = { isPreviewMode = !isPreviewMode }
-                            ) {
-                                Icon(
-                                    imageVector = if (isPreviewMode) Lucide.Pencil else Lucide.Eye,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text(if (isPreviewMode) strings.writeMode else strings.previewMode, maxLines = 1, softWrap = false)
-                            }
-                        }
-                        Spacer(Modifier.width(4.dp))
-                        Button(
-                            enabled = canSave && !isSubmitting,
-                            onClick = onSave
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 8.dp, end = 8.dp, bottom = 6.dp),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(saveLabel, maxLines = 1, softWrap = false)
+                            if (supportsMarkdownPreview) {
+                                IconButton(
+                                    enabled = !isSubmitting,
+                                    onClick = { isPreviewMode = !isPreviewMode }
+                                ) {
+                                    Icon(
+                                        imageVector = previewIcon,
+                                        contentDescription = previewLabel,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Button(
+                                enabled = canSave && !isSubmitting,
+                                onClick = onSave
+                            ) {
+                                Text(saveLabel, maxLines = 1, softWrap = false)
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 8.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            IconButton(enabled = !isSubmitting, onClick = onDismiss) {
+                                Icon(Lucide.X, contentDescription = strings.closeEditor)
+                            }
+                            Column(modifier = Modifier.weight(1f).padding(horizontal = 4.dp)) {
+                                Text(
+                                    text = title,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                if (!subtitle.isNullOrBlank()) {
+                                    Text(
+                                        text = subtitle,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            if (supportsMarkdownPreview) {
+                                TextButton(
+                                    enabled = !isSubmitting,
+                                    onClick = { isPreviewMode = !isPreviewMode }
+                                ) {
+                                    Icon(
+                                        imageVector = previewIcon,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(previewLabel, maxLines = 1, softWrap = false)
+                                }
+                            }
+                            Spacer(Modifier.width(4.dp))
+                            Button(
+                                enabled = canSave && !isSubmitting,
+                                onClick = onSave
+                            ) {
+                                Text(saveLabel, maxLines = 1, softWrap = false)
+                            }
                         }
                     }
                     if (isSubmitting) {
@@ -326,6 +399,7 @@ fun MaxxingFullScreenEditorScaffold(
                     )
                 }
             }
+        }
         }
     }
     }

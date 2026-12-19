@@ -370,10 +370,7 @@ private fun IssuePullDetailPaneContent(
     var showCommentDialog by remember(targetKey) { mutableStateOf(false) }
     var commentDraft by remember(targetKey) { mutableStateOf("") }
     var showEditContentDialog by remember(targetKey) { mutableStateOf(false) }
-    var editContentTitle by remember(targetKey) { mutableStateOf("") }
-    var editContentBody by remember(targetKey) { mutableStateOf("") }
-    var editContentError by remember(targetKey) { mutableStateOf<String?>(null) }
-    var editContentSubmitting by remember(targetKey) { mutableStateOf(false) }
+    var editContentState by remember(targetKey) { mutableStateOf(IssuePullContentEditState()) }
     var showReviewDialog by remember(targetKey) { mutableStateOf(false) }
     var reviewBody by remember(targetKey) { mutableStateOf("") }
     var reviewEvent by remember(targetKey) { mutableStateOf(ReviewEvent.APPROVE) }
@@ -866,11 +863,9 @@ private fun IssuePullDetailPaneContent(
                                     },
                                     onToggleDraft = toggleDraft,
                                     supportsDraftToggle = capabilities.supportsDraftToggle,
-                                    onEditContent = if (item.viewerCanUpdate && capabilities.supportsGraphQl) {
+                                    onEditContent = if (canEditIssueOrPullContent(item.viewerCanUpdate, capabilities.supportsGraphQl)) {
                                         {
-                                            editContentTitle = item.title
-                                            editContentBody = item.body
-                                            editContentError = null
+                                            editContentState = editContentState.start(item.title, item.body)
                                             showEditContentDialog = true
                                         }
                                     } else null
@@ -1723,35 +1718,37 @@ private fun IssuePullDetailPaneContent(
             title = if (isPrKind) strings.issueEditPullTitle else strings.issueEditIssueTitle,
             subtitle = "${editContentItem.repoFullName} #${editContentItem.number}",
             saveLabel = strings.save,
-            canSave = editContentTitle.isNotBlank() && !editContentSubmitting && !attachmentController.isUploading,
-            isSubmitting = editContentSubmitting,
-            errorMsg = editContentError,
-            bodyValue = editContentBody,
-            onBodyChange = {
-                editContentBody = it
-                editContentError = null
-            },
+            canSave = editContentState.canSave && !attachmentController.isUploading,
+            isSubmitting = editContentState.isSubmitting,
+            errorMsg = editContentState.errorMessage,
+            bodyValue = editContentState.body,
+            onBodyChange = { editContentState = editContentState.updateBody(it) },
             bodyLabel = strings.issueEditBodyLabel,
             supportsMarkdownPreview = true,
             onAttachMedia = {
                 attachmentController.attach { snippet ->
-                    editContentBody = appendAttachmentMarkdown(editContentBody, snippet)
+                    editContentState = editContentState.updateBody(
+                        appendAttachmentMarkdown(editContentState.body, snippet)
+                    )
                 }
             },
             isAttachingMedia = attachmentController.isUploading,
             onDismiss = {
-                if (!editContentSubmitting) {
+                if (!editContentState.isSubmitting) {
                     showEditContentDialog = false
-                    editContentError = null
+                    editContentState = IssuePullContentEditState()
                 }
             },
             onSave = {
-                val title = editContentTitle.trim()
-                val body = editContentBody
-                if (title.isBlank()) return@MaxxingFullScreenEditorScaffold
+                if (editContentState.isSubmitting || attachmentController.isUploading) {
+                    return@MaxxingFullScreenEditorScaffold
+                }
+                val nextState = editContentState.beginSubmit()
+                    ?: return@MaxxingFullScreenEditorScaffold
+                editContentState = nextState
+                val title = nextState.title.trim()
+                val body = nextState.body
                 scope.launch {
-                    editContentSubmitting = true
-                    editContentError = null
                     container.repository.updateIssueOrPullContent(
                         owner = target.owner,
                         repo = target.repo,
@@ -1761,7 +1758,7 @@ private fun IssuePullDetailPaneContent(
                         title = title,
                         body = body
                     ).onSuccess {
-                        editContentSubmitting = false
+                        editContentState = IssuePullContentEditState()
                         showEditContentDialog = false
                         detail = detail?.copy(title = title, body = body)
                         onMessage(
@@ -1770,24 +1767,20 @@ private fun IssuePullDetailPaneContent(
                         )
                         loadDetail(forceRefresh = true)
                     }.onFailure { err ->
-                        editContentSubmitting = false
                         val msg = strings.errorMessage(
                             err,
                             if (isPrKind) strings.failedUpdatePullRequest else strings.failedUpdateIssue
                         )
-                        editContentError = msg
+                        editContentState = editContentState.failSubmit(msg)
                         onMessage(msg)
                     }
                 }
             },
             headerContent = {
                 OutlinedTextField(
-                    value = editContentTitle,
-                    onValueChange = {
-                        editContentTitle = it
-                        editContentError = null
-                    },
-                    enabled = !editContentSubmitting,
+                    value = editContentState.title,
+                    onValueChange = { editContentState = editContentState.updateTitle(it) },
+                    enabled = !editContentState.isSubmitting,
                     label = { Text(strings.repoIssueTitleLabel) },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth()

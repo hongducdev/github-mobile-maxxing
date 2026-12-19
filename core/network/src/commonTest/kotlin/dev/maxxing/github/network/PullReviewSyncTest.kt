@@ -25,6 +25,7 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -279,6 +280,10 @@ class PullReviewSyncTest {
         assertNotNull(syncState.pendingReview)
         assertEquals("PRR_existing", syncState.pendingReview?.id)
         assertEquals("RIGHT", syncState.pendingReview?.comments?.firstOrNull()?.diffSide)
+        val pendingThread = syncState.threads.single()
+        assertFalse(pendingThread.viewerCanReply)
+        assertFalse(pendingThread.viewerCanResolve)
+        assertFalse(pendingThread.viewerCanUnresolve)
 
         assertTrue(repo.setPullFileViewed("octocat", "app", 74, "PR_1", "src/Helper.kt", viewed = true).isSuccess)
         assertEquals(FileViewedState.VIEWED, repo.peekPullReviewSyncState("octocat", "app", 74)?.viewedStates?.get("src/Helper.kt"))

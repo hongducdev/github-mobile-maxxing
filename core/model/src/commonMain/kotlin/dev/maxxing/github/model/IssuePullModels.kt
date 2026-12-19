@@ -261,6 +261,9 @@ data class PullReviewThread(
     val subjectType: String = "LINE",
     val isResolved: Boolean = false,
     val isOutdated: Boolean = false,
+    val viewerCanReply: Boolean = false,
+    val viewerCanResolve: Boolean = false,
+    val viewerCanUnresolve: Boolean = false,
     val comments: List<PullReviewComment> = emptyList()
 )
 

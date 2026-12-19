@@ -103,6 +103,7 @@ import com.composables.icons.lucide.Plus
 import com.composables.icons.lucide.Send
 import com.composables.icons.lucide.Sparkles
 import com.composables.icons.lucide.Trash2
+import com.composables.icons.lucide.Undo2
 import com.composables.icons.lucide.X
 import dev.maxxing.github.app.AppContainer
 import dev.maxxing.github.app.IssuePullTarget
@@ -196,6 +197,8 @@ internal fun PullReviewModeScreen(
     var composerState by remember { mutableStateOf(ReviewCommentComposerState()) }
     var threadReplyState by remember { mutableStateOf(ReviewThreadReplyState()) }
     var threadActionBusyId by remember { mutableStateOf<String?>(null) }
+    var resolvingThreadId by remember { mutableStateOf<String?>(null) }
+    val syncRequestGuard = remember { LatestRequestGuard() }
     val canManageThreads = container.repository.activeCapabilities().supportsGraphQl
 
     var reviewEvent by remember { mutableStateOf(ReviewEvent.APPROVE) }
@@ -211,19 +214,23 @@ internal fun PullReviewModeScreen(
         }
     }
 
-    fun refreshSyncState(forceRefresh: Boolean = true) {
-        scope.launch {
-            syncBusy = true
-            container.repository.getPullReviewSyncState(target.owner, target.repo, target.number, forceRefresh)
-                .onSuccess { fresh ->
-                    localSyncState = fresh
-                    onSyncStateUpdated(fresh)
-                }
-                .onFailure { err ->
-                    onMessage(strings.errorMessage(err, strings.reviewModeSyncError))
-                }
-            syncBusy = false
+    suspend fun refreshSyncStateNow(forceRefresh: Boolean) {
+        val token = syncRequestGuard.next()
+        syncBusy = true
+        val result = container.repository.getPullReviewSyncState(target.owner, target.repo, target.number, forceRefresh)
+        if (!syncRequestGuard.isLatest(token)) return
+        result.onSuccess { fresh ->
+            localSyncState = mergeReviewSyncRefresh(localSyncState, isLatest = true, refreshed = fresh)
+            onSyncStateUpdated(fresh)
+        }.onFailure { err ->
+            localSyncState = mergeReviewSyncRefresh(localSyncState, isLatest = true, refreshed = null)
+            onMessage(strings.errorMessage(err, strings.reviewModeSyncError))
         }
+        syncBusy = false
+    }
+
+    fun refreshSyncState(forceRefresh: Boolean = true) {
+        scope.launch { refreshSyncStateNow(forceRefresh) }
     }
 
     LaunchedEffect(target.owner, target.repo, target.number) {
@@ -353,14 +360,18 @@ internal fun PullReviewModeScreen(
 
     fun toggleThreadResolved(thread: PullReviewThread) {
         if (threadActionBusyId != null || actionBusy || threadReplyState.isSubmitting) return
+        val resolutionAction = reviewThreadActionPermissions(thread, canManageThreads).resolutionAction ?: return
+        val shouldResolve = resolutionAction == ReviewThreadResolutionAction.RESOLVE
         threadActionBusyId = thread.id
+        resolvingThreadId = thread.id
         scope.launch {
-            val result = if (thread.isResolved) {
-                container.repository.unresolvePullReviewThread(target.owner, target.repo, target.number, thread.id)
-            } else {
+            val result = if (shouldResolve) {
                 container.repository.resolvePullReviewThread(target.owner, target.repo, target.number, thread.id)
+            } else {
+                container.repository.unresolvePullReviewThread(target.owner, target.repo, target.number, thread.id)
             }
-            result.onSuccess { resolution ->
+            if (result.isSuccess) {
+                val resolution = result.getOrThrow()
                 localSyncState = localSyncState.copy(
                     threads = localSyncState.threads.map { existing ->
                         if (existing.id == thread.id) existing.copy(isResolved = resolution.isResolved) else existing
@@ -371,33 +382,47 @@ internal fun PullReviewModeScreen(
                     if (resolution.isResolved) strings.reviewModeThreadResolved
                     else strings.reviewModeThreadUnresolved
                 )
-                refreshSyncState(forceRefresh = true)
-            }.onFailure { err ->
-                onMessage(strings.errorMessage(err, strings.reviewModeThreadUpdateFailed))
+                refreshSyncStateNow(forceRefresh = true)
+            } else {
+                onMessage(
+                    strings.errorMessage(
+                        result.exceptionOrNull() ?: IllegalStateException("Resolution update failed"),
+                        strings.reviewModeThreadUpdateFailed
+                    )
+                )
             }
+            resolvingThreadId = null
             threadActionBusyId = null
         }
     }
 
     fun submitThreadReply(thread: PullReviewThread) {
         if (threadActionBusyId != null || actionBusy || !threadReplyState.canSubmit) return
+        if (!reviewThreadActionPermissions(thread, canManageThreads).canReply) return
         val body = threadReplyState.body.trim()
         if (body.isBlank()) return
         threadReplyState = threadReplyState.beginSubmit()
         threadActionBusyId = thread.id
         scope.launch {
-            container.repository.replyToPullReviewThread(
+            val result = container.repository.replyToPullReviewThread(
                 owner = target.owner,
                 repo = target.repo,
                 number = target.number,
                 threadId = thread.id,
                 body = body
-            ).onSuccess {
+            )
+            if (result.isSuccess) {
+                val reply = result.getOrThrow()
+                localSyncState = appendThreadReply(localSyncState, thread, reply)
+                onSyncStateUpdated(localSyncState)
                 threadReplyState = threadReplyState.succeedSubmit()
                 onMessage(strings.reviewModeReplyPosted)
-                refreshSyncState(forceRefresh = true)
-            }.onFailure { err ->
-                val message = strings.errorMessage(err, strings.reviewModeReplyFailed)
+                refreshSyncStateNow(forceRefresh = true)
+            } else {
+                val message = strings.errorMessage(
+                    result.exceptionOrNull() ?: IllegalStateException("Reply failed"),
+                    strings.reviewModeReplyFailed
+                )
                 threadReplyState = threadReplyState.failSubmit(message)
                 onMessage(message)
             }
@@ -408,10 +433,13 @@ internal fun PullReviewModeScreen(
     val threadActions = ReviewThreadActions(
         enabled = canManageThreads,
         busyThreadId = threadActionBusyId,
+        resolvingThreadId = resolvingThreadId,
         globalBusy = actionBusy,
         replyState = threadReplyState,
         onReplyClick = { thread ->
-            if (threadActionBusyId == null && !actionBusy) {
+            if (threadActionBusyId == null && !actionBusy &&
+                reviewThreadActionPermissions(thread, canManageThreads).canReply
+            ) {
                 threadReplyState = threadReplyState.open(thread.id)
             }
         },
@@ -429,7 +457,13 @@ internal fun PullReviewModeScreen(
 
     MaxxingPredictiveBackContainer(
         enabled = !hasAnyOverlay,
-        onBack = onDismiss,
+        onBack = {
+            when (reviewModeBackAction(hasAnyOverlay, threadReplyState)) {
+                ReviewModeBackAction.CANCEL_REPLY -> threadReplyState = threadReplyState.cancel()
+                ReviewModeBackAction.DISMISS -> onDismiss()
+                ReviewModeBackAction.NONE -> Unit
+            }
+        },
         modifier = Modifier.fillMaxSize()
     ) {
         Surface(
@@ -584,9 +618,9 @@ internal fun PullReviewModeScreen(
                                 collectReviewCommentsForFile(localSyncState, filename)
                             }
                             val threadsByLine = remember(localSyncState.threads, filename) {
-                                localSyncState.threads
-                                    .filter { it.path == filename }
-                                    .groupBy { if (it.subjectType == "FILE") null else (it.line ?: it.originalLine) }
+                                actionablePublishedThreads(
+                                    localSyncState.threads.filter { it.path == filename }
+                                ).groupBy { if (it.subjectType == "FILE") null else (it.line ?: it.originalLine) }
                             }
                             val isCollapsed = entry.autoCollapsed && manuallyExpandedCollapsed[filename] != true
 
@@ -1615,14 +1649,13 @@ private fun PullReviewFilePage(
 
             // File-level comments
             val fileComments = commentsByLine[null].orEmpty()
-            if (fileComments.isNotEmpty()) {
+            val fileThreads = threadsByLine[null].orEmpty()
+            if (fileComments.isNotEmpty() || fileThreads.isNotEmpty()) {
                 item(key = "review_file_comments_${file.filename}", contentType = "review_comment_block") {
                     ReviewInlineCommentBlock(
                         comments = fileComments,
-                        threads = threadsByLine[null].orEmpty(),
+                        threads = fileThreads,
                         threadActions = threadActions,
-                        isResolved = threadsByLine[null]?.all { it.isResolved } == true && threadsByLine[null]?.isNotEmpty() == true,
-                        isOutdated = threadsByLine[null]?.any { it.isOutdated } == true,
                         onEditPending = onEditPendingComment,
                         onDeletePending = onDeletePendingComment,
                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
@@ -1763,13 +1796,11 @@ private fun PullReviewFilePage(
                                 }
                             }
 
-                            if (matchingComments.isNotEmpty()) {
+                            if (matchingComments.isNotEmpty() || matchingThreads.isNotEmpty()) {
                                 ReviewInlineCommentBlock(
                                     comments = matchingComments,
                                     threads = matchingThreads,
                                     threadActions = threadActions,
-                                    isResolved = matchingThreads.isNotEmpty() && matchingThreads.all { it.isResolved },
-                                    isOutdated = matchingThreads.any { it.isOutdated },
                                     onEditPending = onEditPendingComment,
                                     onDeletePending = onDeletePendingComment,
                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
@@ -1784,33 +1815,68 @@ private fun PullReviewFilePage(
 }
 
 @Composable
-private fun ReviewInlineCommentBlock(
+internal fun ReviewInlineCommentBlock(
     comments: List<PullReviewComment>,
     threads: List<PullReviewThread>,
     threadActions: ReviewThreadActions,
-    isResolved: Boolean,
-    isOutdated: Boolean,
     onEditPending: (PullReviewComment) -> Unit,
     onDeletePending: (PullReviewComment) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val publishedThreads = remember(threads) { actionablePublishedThreads(threads) }
+    val publishedCommentIds = remember(publishedThreads) {
+        publishedThreads.flatMap { it.comments }.mapTo(HashSet()) { it.id }
+    }
+    val standaloneComments = remember(comments, publishedCommentIds) {
+        comments.filter { it.id !in publishedCommentIds }
+    }
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        publishedThreads.forEach { thread ->
+            ReviewThreadCommentCard(
+                thread = thread,
+                threadActions = threadActions,
+                onEditPending = onEditPending,
+                onDeletePending = onDeletePending
+            )
+        }
+        if (standaloneComments.isNotEmpty()) {
+            ReviewPendingCommentsCard(
+                comments = standaloneComments,
+                onEditPending = onEditPending,
+                onDeletePending = onDeletePending
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReviewThreadCommentCard(
+    thread: PullReviewThread,
+    threadActions: ReviewThreadActions,
+    onEditPending: (PullReviewComment) -> Unit,
+    onDeletePending: (PullReviewComment) -> Unit
+) {
     val strings = appStrings()
     val graphitePalette = LocalGraphitePalette.current
     val colorScheme = MaterialTheme.colorScheme
+    val permissions = reviewThreadActionPermissions(thread, threadActions.enabled)
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
         ),
-        modifier = modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth()
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (isResolved || isOutdated) {
+            if (thread.isResolved || thread.isOutdated) {
                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (isResolved) {
+                    if (thread.isResolved) {
                         ExpressiveStatusPill(
                             label = strings.reviewModeResolvedBadge,
                             containerColor = Color(0xFF16A34A).copy(alpha = 0.16f),
@@ -1821,7 +1887,7 @@ private fun ReviewInlineCommentBlock(
                             icon = Lucide.Check
                         )
                     }
-                    if (isOutdated) {
+                    if (thread.isOutdated) {
                         ExpressiveStatusPill(
                             label = strings.reviewModeOutdatedBadge,
                             containerColor = MaterialTheme.colorScheme.surfaceContainerHighest,
@@ -1830,60 +1896,20 @@ private fun ReviewInlineCommentBlock(
                     }
                 }
             }
-            comments.forEachIndexed { idx, comment ->
-                if (idx > 0) {
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        UserAvatar(comment.author.avatarUrl, comment.author.login, sizeDp = 20)
-                        Text(
-                            text = "@${comment.author.login}",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                        if (comment.isPending) {
-                            ExpressiveStatusPill(
-                                label = strings.reviewModePendingBadge,
-                                containerColor = MaterialTheme.colorScheme.tertiaryContainer,
-                                contentColor = MaterialTheme.colorScheme.onTertiaryContainer
-                            )
-                        }
-                        Spacer(Modifier.weight(1f))
-                        if (comment.isPending && comment.viewerCanUpdate) {
-                            IconButton(onClick = { onEditPending(comment) }, modifier = Modifier.size(26.dp)) {
-                                Icon(
-                                    Lucide.Pencil,
-                                    contentDescription = strings.reviewModeEditCommentDesc,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                        if (comment.isPending && comment.viewerCanDelete) {
-                            IconButton(onClick = { onDeletePending(comment) }, modifier = Modifier.size(26.dp)) {
-                                Icon(
-                                    Lucide.Trash2,
-                                    contentDescription = strings.reviewModeDeleteCommentDesc,
-                                    tint = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                        }
-                    }
-                    GitHubMarkdown(comment.body)
-                }
-            }
-            if (threadActions.enabled && threads.isNotEmpty()) {
-                val threadBusy = threadActions.globalBusy || threadActions.busyThreadId != null
-                threads.forEach { thread ->
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
+            ReviewInlineComments(
+                comments = thread.comments,
+                onEditPending = onEditPending,
+                onDeletePending = onDeletePending
+            )
+            val threadBusy = threadActions.globalBusy || threadActions.busyThreadId != null
+            if (permissions.hasAnyAction) {
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (permissions.canReply) {
                         TextButton(
                             enabled = !threadBusy,
                             onClick = { threadActions.onReplyClick(thread) },
@@ -1900,98 +1926,203 @@ private fun ReviewInlineCommentBlock(
                                 style = MaterialTheme.typography.labelMedium
                             )
                         }
-                        Spacer(Modifier.weight(1f))
-                        val resolvingThread = threadActions.busyThreadId == thread.id &&
-                            !threadActions.replyState.isSubmitting
-                        TextButton(
-                            enabled = !threadBusy,
-                            onClick = { threadActions.onToggleResolved(thread) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            if (resolvingThread) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(14.dp),
-                                    strokeWidth = 2.dp
-                                )
-                            } else {
-                                Icon(
-                                    if (thread.isResolved) Lucide.CircleDot else Lucide.CircleCheck,
-                                    contentDescription = null,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                            }
-                            Spacer(Modifier.width(4.dp))
-                            Text(
-                                text = if (thread.isResolved) strings.reviewModeUnresolveAction
-                                else strings.reviewModeResolveAction,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
                     }
-                    if (threadActions.replyState.threadId == thread.id) {
-                        val reply = threadActions.replyState
-                        val replyBusy = threadActions.globalBusy || threadActions.busyThreadId != null
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainerLowest,
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(10.dp),
-                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                    Spacer(Modifier.weight(1f))
+                    when (permissions.resolutionAction) {
+                        ReviewThreadResolutionAction.RESOLVE,
+                        ReviewThreadResolutionAction.UNRESOLVE -> {
+                            val action = permissions.resolutionAction
+                            val resolvingThread = threadActions.resolvingThreadId == thread.id
+                            TextButton(
+                                enabled = !threadBusy,
+                                onClick = { threadActions.onToggleResolved(thread) },
+                                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
                             ) {
-                                if (reply.errorMessage != null) {
-                                    Surface(
-                                        shape = MaterialTheme.shapes.small,
-                                        color = MaterialTheme.colorScheme.errorContainer,
-                                        modifier = Modifier.fillMaxWidth()
-                                    ) {
-                                        Text(
-                                            text = reply.errorMessage,
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onErrorContainer,
-                                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
-                                        )
-                                    }
+                                if (resolvingThread) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        if (action == ReviewThreadResolutionAction.UNRESOLVE) {
+                                            Lucide.Undo2
+                                        } else {
+                                            Lucide.CircleCheck
+                                        },
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp)
+                                    )
                                 }
-                                OutlinedTextField(
-                                    value = reply.body,
-                                    onValueChange = threadActions.onReplyBodyChange,
-                                    enabled = !reply.isSubmitting && !replyBusy,
-                                    label = { Text(strings.reviewModeReplyTitle) },
-                                    minLines = 2,
-                                    maxLines = 6,
-                                    modifier = Modifier.fillMaxWidth()
+                                Spacer(Modifier.width(4.dp))
+                                Text(
+                                    text = if (action == ReviewThreadResolutionAction.UNRESOLVE) {
+                                        strings.reviewModeUnresolveAction
+                                    } else {
+                                        strings.reviewModeResolveAction
+                                    },
+                                    style = MaterialTheme.typography.labelMedium
                                 )
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.End,
-                                    verticalAlignment = Alignment.CenterVertically
-                                ) {
-                                    TextButton(
-                                        enabled = !reply.isSubmitting && !replyBusy,
-                                        onClick = threadActions.onCancelReply
-                                    ) {
-                                        Text(strings.cancel)
-                                    }
-                                    Spacer(Modifier.width(6.dp))
-                                    Button(
-                                        enabled = reply.canSubmit && !replyBusy,
-                                        onClick = { threadActions.onSubmitReply(thread) }
-                                    ) {
-                                        if (reply.isSubmitting) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(14.dp),
-                                                strokeWidth = 2.dp
-                                            )
-                                            Spacer(Modifier.width(6.dp))
-                                        }
-                                        Text(strings.issueCommentPost)
-                                    }
-                                }
                             }
                         }
+                        null -> Unit
                     }
+                }
+            }
+            if (threadActions.replyState.threadId == thread.id) {
+                ReviewThreadReplyComposer(
+                    thread = thread,
+                    threadActions = threadActions
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReviewPendingCommentsCard(
+    comments: List<PullReviewComment>,
+    onEditPending: (PullReviewComment) -> Unit,
+    onDeletePending: (PullReviewComment) -> Unit
+) {
+    Card(
+        shape = MaterialTheme.shapes.medium,
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ReviewInlineComments(
+                comments = comments,
+                onEditPending = onEditPending,
+                onDeletePending = onDeletePending
+            )
+        }
+    }
+}
+
+@Composable
+private fun ReviewInlineComments(
+    comments: List<PullReviewComment>,
+    onEditPending: (PullReviewComment) -> Unit,
+    onDeletePending: (PullReviewComment) -> Unit
+) {
+    val strings = appStrings()
+    comments.forEachIndexed { idx, comment ->
+        if (idx > 0) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                UserAvatar(comment.author.avatarUrl, comment.author.login, sizeDp = 20)
+                Text(
+                    text = "@${comment.author.login}",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                if (comment.isPending) {
+                    ExpressiveStatusPill(
+                        label = strings.reviewModePendingBadge,
+                        containerColor = MaterialTheme.colorScheme.tertiaryContainer,
+                        contentColor = MaterialTheme.colorScheme.onTertiaryContainer
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (comment.isPending && comment.viewerCanUpdate) {
+                    IconButton(onClick = { onEditPending(comment) }, modifier = Modifier.size(26.dp)) {
+                        Icon(
+                            Lucide.Pencil,
+                            contentDescription = strings.reviewModeEditCommentDesc,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+                if (comment.isPending && comment.viewerCanDelete) {
+                    IconButton(onClick = { onDeletePending(comment) }, modifier = Modifier.size(26.dp)) {
+                        Icon(
+                            Lucide.Trash2,
+                            contentDescription = strings.reviewModeDeleteCommentDesc,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+            GitHubMarkdown(comment.body)
+        }
+    }
+}
+
+@Composable
+private fun ReviewThreadReplyComposer(
+    thread: PullReviewThread,
+    threadActions: ReviewThreadActions
+) {
+    val strings = appStrings()
+    val reply = threadActions.replyState
+    val replyBusy = threadActions.globalBusy || threadActions.busyThreadId != null
+    Surface(
+        shape = MaterialTheme.shapes.medium,
+        color = MaterialTheme.colorScheme.surfaceContainerLowest,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (reply.errorMessage != null) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = MaterialTheme.colorScheme.errorContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = reply.errorMessage,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            OutlinedTextField(
+                value = reply.body,
+                onValueChange = threadActions.onReplyBodyChange,
+                enabled = !reply.isSubmitting && !replyBusy,
+                label = { Text(strings.reviewModeReplyTitle) },
+                minLines = 2,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(
+                    enabled = !reply.isSubmitting && !replyBusy,
+                    onClick = threadActions.onCancelReply
+                ) {
+                    Text(strings.cancel)
+                }
+                Spacer(Modifier.width(6.dp))
+                Button(
+                    enabled = reply.canSubmit && !replyBusy,
+                    onClick = { threadActions.onSubmitReply(thread) }
+                ) {
+                    if (reply.isSubmitting) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(14.dp),
+                            strokeWidth = 2.dp
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(strings.issueCommentPost)
                 }
             }
         }

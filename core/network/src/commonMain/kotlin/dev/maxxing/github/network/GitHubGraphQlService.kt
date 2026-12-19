@@ -662,6 +662,9 @@ class GitHubGraphQlService(
                       subjectType
                       isResolved
                       isOutdated
+                      viewerCanReply
+                      viewerCanResolve
+                      viewerCanUnresolve
                       comments(first: 20) {
                         nodes {
                           id
@@ -786,6 +789,9 @@ class GitHubGraphQlService(
                 subjectType = subjectType,
                 isResolved = obj.bool("isResolved") ?: false,
                 isOutdated = obj.bool("isOutdated") ?: false,
+                viewerCanReply = obj.bool("viewerCanReply") ?: false,
+                viewerCanResolve = obj.bool("viewerCanResolve") ?: false,
+                viewerCanUnresolve = obj.bool("viewerCanUnresolve") ?: false,
                 comments = comments
             )
         }
@@ -830,6 +836,12 @@ class GitHubGraphQlService(
         threadId: String,
         body: String
     ): PullReviewComment {
+        if (threadId.isBlank()) {
+            throw GitHubApiException(422, "Thread id cannot be blank", isSyntheticStatus = true)
+        }
+        if (body.isBlank()) {
+            throw GitHubApiException(422, "Reply body cannot be blank", isSyntheticStatus = true)
+        }
         val mutation = """
             mutation(${"$"}threadId: ID!, ${"$"}body: String!) {
               addPullRequestReviewThreadReply(input: { pullRequestReviewThreadId: ${"$"}threadId, body: ${"$"}body }) {
@@ -882,6 +894,9 @@ class GitHubGraphQlService(
         threadId: String,
         resolved: Boolean
     ): PullReviewThreadResolution {
+        if (threadId.isBlank()) {
+            throw GitHubApiException(422, "Thread id cannot be blank", isSyntheticStatus = true)
+        }
         val op = if (resolved) "resolveReviewThread" else "unresolveReviewThread"
         val mutation = """
             mutation(${"$"}threadId: ID!) {
@@ -905,6 +920,9 @@ class GitHubGraphQlService(
         title: String,
         body: String
     ) {
+        if (nodeId.isBlank()) {
+            throw GitHubApiException(422, "Node id cannot be blank", isSyntheticStatus = true)
+        }
         if (title.isBlank()) {
             throw GitHubApiException(422, "Title cannot be blank", isSyntheticStatus = true)
         }

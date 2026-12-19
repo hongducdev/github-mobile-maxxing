@@ -172,4 +172,172 @@ class PullReviewHelpersTest {
         assertEquals(1, grouped[10]?.size)
         assertEquals(1, grouped[null]?.size)
     }
+
+    private fun reviewComment(
+        id: String,
+        body: String = "comment",
+        isPending: Boolean = false,
+        viewerCanUpdate: Boolean = false
+    ) = PullReviewComment(
+        id = id,
+        path = "src/A.kt",
+        line = 10,
+        diffSide = "RIGHT",
+        body = body,
+        author = UserSummary("alice", ""),
+        createdAt = "2026-12-19T00:00:00Z",
+        isPending = isPending,
+        viewerCanUpdate = viewerCanUpdate,
+        viewerCanDelete = viewerCanUpdate
+    )
+
+    private fun reviewThread(
+        id: String,
+        comments: List<PullReviewComment>,
+        isResolved: Boolean = false,
+        canReply: Boolean = false,
+        canResolve: Boolean = false,
+        canUnresolve: Boolean = false,
+        subjectType: String = "LINE"
+    ) = PullReviewThread(
+        id = id,
+        path = "src/A.kt",
+        line = if (subjectType == "FILE") null else 10,
+        diffSide = "RIGHT",
+        subjectType = subjectType,
+        isResolved = isResolved,
+        viewerCanReply = canReply,
+        viewerCanResolve = canResolve,
+        viewerCanUnresolve = canUnresolve,
+        comments = comments
+    )
+
+    @Test
+    fun filtersActionablePublishedThreadsAndPartitionsPendingOnlyThreads() {
+        val pendingOnly = reviewThread("t-pending", listOf(reviewComment("c-pending", isPending = true)))
+        val published = reviewThread("t-published", listOf(reviewComment("c-published")))
+        val mixed = reviewThread(
+            "t-mixed",
+            listOf(reviewComment("c-published-2"), reviewComment("c-pending-reply", isPending = true))
+        )
+        val blankId = reviewThread("", listOf(reviewComment("c-blank")))
+        val fileThread = reviewThread(
+            "t-file",
+            listOf(reviewComment("c-file")),
+            subjectType = "FILE"
+        )
+        val all = listOf(pendingOnly, published, mixed, blankId, fileThread)
+
+        assertFalse(isPublishedActionableThread(pendingOnly))
+        assertFalse(isPublishedActionableThread(blankId))
+        assertTrue(isPublishedActionableThread(published))
+        assertTrue(isPublishedActionableThread(mixed))
+        assertTrue(isPublishedActionableThread(fileThread))
+        assertEquals(
+            listOf("t-published", "t-mixed", "t-file"),
+            actionablePublishedThreads(all).map { it.id }
+        )
+
+        val partition = partitionReviewThreads(all)
+        assertEquals(listOf("t-published", "t-mixed", "t-file"), partition.published.map { it.id })
+        assertEquals(listOf("t-pending", ""), partition.pendingOnly.map { it.id })
+    }
+
+    @Test
+    fun gatesThreadActionsByPublishedStateAndViewerPermissions() {
+        val published = listOf(reviewComment("c1"))
+        val pendingOnly = listOf(reviewComment("c1", isPending = true))
+
+        val replyOnly = reviewThreadActionPermissions(
+            reviewThread("t1", published, canReply = true, canResolve = false, canUnresolve = true),
+            githubActionsEnabled = true
+        )
+        assertTrue(replyOnly.canReply)
+        assertNull(replyOnly.resolutionAction)
+        assertTrue(replyOnly.hasAnyAction)
+
+        val resolveOnly = reviewThreadActionPermissions(
+            reviewThread("t1", published, isResolved = false, canResolve = true),
+            githubActionsEnabled = true
+        )
+        assertFalse(resolveOnly.canReply)
+        assertEquals(ReviewThreadResolutionAction.RESOLVE, resolveOnly.resolutionAction)
+        assertTrue(resolveOnly.hasAnyAction)
+
+        val unresolveOnly = reviewThreadActionPermissions(
+            reviewThread("t1", published, isResolved = true, canResolve = true, canUnresolve = true),
+            githubActionsEnabled = true
+        )
+        assertEquals(ReviewThreadResolutionAction.UNRESOLVE, unresolveOnly.resolutionAction)
+
+        val resolvedWithoutUnresolve = reviewThreadActionPermissions(
+            reviewThread("t1", published, isResolved = true, canResolve = true, canUnresolve = false),
+            githubActionsEnabled = true
+        )
+        assertFalse(resolvedWithoutUnresolve.hasAnyAction)
+
+        val pending = reviewThreadActionPermissions(
+            reviewThread("t-pending", pendingOnly, canReply = true, canResolve = true, canUnresolve = true),
+            githubActionsEnabled = true
+        )
+        assertFalse(pending.canReply)
+        assertNull(pending.resolutionAction)
+        assertFalse(pending.hasAnyAction)
+
+        val blankId = reviewThreadActionPermissions(
+            reviewThread("", published, canReply = true, canResolve = true),
+            githubActionsEnabled = true
+        )
+        assertFalse(blankId.hasAnyAction)
+
+        val nonGitHub = reviewThreadActionPermissions(
+            reviewThread("t1", published, canReply = true, canResolve = true, canUnresolve = true),
+            githubActionsEnabled = false
+        )
+        assertFalse(nonGitHub.hasAnyAction)
+    }
+
+    @Test
+    fun appendsReturnedReplyWithThreadContextAndSurvivesFailedRefresh() {
+        val originalComment = reviewComment("c1", body = "Original")
+        val thread = reviewThread("PRRT_1", listOf(originalComment), canReply = true)
+        val otherThread = reviewThread("PRRT_2", listOf(reviewComment("c-other")))
+        val state = PullReviewSyncState(threads = listOf(thread, otherThread))
+        val rawReply = PullReviewComment(
+            id = "c2",
+            path = "",
+            body = "Reply body",
+            author = UserSummary("reviewer", ""),
+            createdAt = "2026-12-19T00:01:00Z",
+            isPending = true,
+            viewerCanUpdate = true,
+            viewerCanDelete = true
+        )
+
+        val updated = appendThreadReply(state, thread, rawReply)
+        val updatedThread = updated.threads.first { it.id == "PRRT_1" }
+        assertEquals(listOf("c1", "c2"), updatedThread.comments.map { it.id })
+        val appended = updatedThread.comments.last()
+        assertEquals("src/A.kt", appended.path)
+        assertEquals(10, appended.line)
+        assertEquals("RIGHT", appended.diffSide)
+        assertEquals("LINE", appended.subjectType)
+        assertFalse(appended.isPending)
+        assertEquals("Reply body", appended.body)
+        assertEquals("2026-12-19T00:01:00Z", appended.createdAt)
+        assertEquals("reviewer", appended.author.login)
+        assertTrue(appended.viewerCanUpdate)
+        assertTrue(appended.viewerCanDelete)
+        assertEquals(originalComment, updatedThread.comments.first())
+        assertEquals(otherThread, updated.threads.first { it.id == "PRRT_2" })
+
+        // Duplicate ids from a retried append are ignored.
+        assertEquals(updated, appendThreadReply(updated, thread, rawReply))
+
+        // A failed or stale refresh must keep the locally appended reply.
+        assertEquals(updated, mergeReviewSyncRefresh(updated, isLatest = true, refreshed = null))
+        assertEquals(updated, mergeReviewSyncRefresh(updated, isLatest = false, refreshed = state))
+        val refreshed = state.copy(threads = state.threads.map { if (it.id == "PRRT_1") it.copy(isResolved = true) else it })
+        assertEquals(refreshed, mergeReviewSyncRefresh(updated, isLatest = true, refreshed = refreshed))
+    }
 }

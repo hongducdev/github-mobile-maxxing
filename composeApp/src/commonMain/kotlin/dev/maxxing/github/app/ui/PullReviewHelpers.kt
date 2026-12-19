@@ -8,6 +8,7 @@ import dev.maxxing.github.model.FileViewedState
 import dev.maxxing.github.model.PullFileChange
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
+import dev.maxxing.github.model.PullReviewThread
 
 enum class ReviewFileCategory {
     PRIMARY,
@@ -225,6 +226,107 @@ fun buildSuggestedChangeComment(note: String, suggestedCode: String): String {
         "$cleanNote\n\n$suggestionBlock"
     }
 }
+
+/**
+ * A review thread is actionable only once it is published (has a non-blank node id and at least
+ * one non-pending comment). Threads belonging only to the viewer's pending review are drafts and
+ * must keep draft edit/delete behavior without thread actions.
+ */
+fun isPublishedActionableThread(thread: PullReviewThread): Boolean =
+    thread.id.isNotBlank() && thread.comments.any { !it.isPending }
+
+fun actionablePublishedThreads(threads: List<PullReviewThread>): List<PullReviewThread> =
+    threads.filter(::isPublishedActionableThread)
+
+data class ReviewThreadPartition(
+    val published: List<PullReviewThread>,
+    val pendingOnly: List<PullReviewThread>
+)
+
+fun partitionReviewThreads(threads: List<PullReviewThread>): ReviewThreadPartition {
+    val (published, pendingOnly) = threads.partition(::isPublishedActionableThread)
+    return ReviewThreadPartition(published = published, pendingOnly = pendingOnly)
+}
+
+enum class ReviewThreadResolutionAction {
+    RESOLVE,
+    UNRESOLVE
+}
+
+data class ReviewThreadActionPermissions(
+    val canReply: Boolean = false,
+    val resolutionAction: ReviewThreadResolutionAction? = null
+) {
+    val hasAnyAction: Boolean get() = canReply || resolutionAction != null
+}
+
+/**
+ * Combines GitHub's per-thread permissions with provider capability gating. Pending-only threads
+ * never expose thread actions, and an already-resolved thread only allows Unresolve (and vice versa).
+ */
+fun reviewThreadActionPermissions(
+    thread: PullReviewThread,
+    githubActionsEnabled: Boolean
+): ReviewThreadActionPermissions {
+    if (!githubActionsEnabled || !isPublishedActionableThread(thread)) {
+        return ReviewThreadActionPermissions()
+    }
+    val resolutionAction = when {
+        !thread.isResolved && thread.viewerCanResolve -> ReviewThreadResolutionAction.RESOLVE
+        thread.isResolved && thread.viewerCanUnresolve -> ReviewThreadResolutionAction.UNRESOLVE
+        else -> null
+    }
+    return ReviewThreadActionPermissions(
+        canReply = thread.viewerCanReply,
+        resolutionAction = resolutionAction
+    )
+}
+
+/**
+ * Normalizes a reply returned by `addPullRequestReviewThreadReply` into the same thread context
+ * (path, line, side) and ensures it is treated as published immediately in local state.
+ */
+fun normalizeThreadReplyComment(
+    thread: PullReviewThread,
+    comment: PullReviewComment
+): PullReviewComment = comment.copy(
+    path = comment.path.ifBlank { thread.path },
+    line = comment.line ?: thread.line,
+    originalLine = comment.originalLine ?: thread.originalLine,
+    startLine = comment.startLine ?: thread.startLine,
+    diffSide = comment.diffSide?.takeIf { it.isNotBlank() } ?: thread.diffSide,
+    subjectType = comment.subjectType.ifBlank { thread.subjectType },
+    isPending = false
+)
+
+fun appendThreadReply(
+    state: PullReviewSyncState,
+    thread: PullReviewThread,
+    comment: PullReviewComment
+): PullReviewSyncState {
+    val normalized = normalizeThreadReplyComment(thread, comment)
+    return state.copy(
+        threads = state.threads.map { existing ->
+            if (existing.id != thread.id) {
+                existing
+            } else if (normalized.id.isNotBlank() && existing.comments.any { it.id == normalized.id }) {
+                existing
+            } else {
+                existing.copy(comments = existing.comments + normalized)
+            }
+        }
+    )
+}
+
+/**
+ * Applies a sync refresh only when it belongs to the latest request and succeeded. A failed or
+ * superseded refresh leaves optimistic/local state (such as a just-posted reply) intact.
+ */
+fun mergeReviewSyncRefresh(
+    current: PullReviewSyncState,
+    isLatest: Boolean,
+    refreshed: PullReviewSyncState?
+): PullReviewSyncState = if (isLatest && refreshed != null) refreshed else current
 
 /**
  * Indexes all pending + submitted comments for a given [filename] by target line number (`null` for file-level).

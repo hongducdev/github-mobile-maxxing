@@ -103,6 +103,9 @@ class MobileReviewActionsNetworkTest {
                                         "subjectType": "LINE",
                                         "isResolved": $threadResolved,
                                         "isOutdated": false,
+                                        "viewerCanReply": true,
+                                        "viewerCanResolve": true,
+                                        "viewerCanUnresolve": true,
                                         "comments": {
                                           "nodes": [{
                                             "id": "PRC_1",
@@ -201,7 +204,11 @@ class MobileReviewActionsNetworkTest {
 
         val initialState = repo.getPullReviewSyncState("octo", "app", 74).getOrThrow()
         assertEquals(1, syncRequests)
-        assertFalse(initialState.threads.single().isResolved)
+        val initialThread = initialState.threads.single()
+        assertFalse(initialThread.isResolved)
+        assertTrue(initialThread.viewerCanReply)
+        assertTrue(initialThread.viewerCanResolve)
+        assertTrue(initialThread.viewerCanUnresolve)
 
         val reply = repo.replyToPullReviewThread("octo", "app", 74, "PRRT_1", "Reply body").getOrThrow()
         assertEquals("PRC_2", reply.id)
@@ -495,31 +502,353 @@ class MobileReviewActionsNetworkTest {
     }
 
     @Test
-    fun forgejoProviderRejectsNewGitHubOnlyMutationsWithoutNetworkCalls() = runTest {
+    fun serviceBlankArgumentGuardsRejectBeforeNetworkAndAllowEmptyBodyEdit() = runTest {
+        var requests = 0
+        var lastUpdateBody: String? = null
+        val engine = MockEngine { request ->
+            requests++
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            val vars = req["variables"]?.jsonObject ?: error("missing variables")
+            lastUpdateBody = vars["body"]?.jsonPrimitive?.contentOrNull
+            when {
+                query.contains("updateIssue(") -> respond(
+                    content = """{ "data": { "updateIssue": { "issue": { "id": "ISSUE_10", "title": "Title", "body": "" } } } }""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                query.contains("updatePullRequest(") -> respond(
+                    content = """{ "data": { "updatePullRequest": { "pullRequest": { "id": "PR_20", "title": "Title", "body": "" } } } }""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> error("Unexpected query: $query")
+            }
+        }
+        val gql = GitHubGraphQlService(createClient(engine))
+
+        suspend fun expectBlankRejection(block: suspend () -> Unit) {
+            val error = assertFailsWith<GitHubApiException> { block() }
+            assertEquals(422, error.statusCode)
+        }
+
+        expectBlankRejection { gql.addPullRequestReviewThreadReply("", "Reply") }
+        expectBlankRejection { gql.addPullRequestReviewThreadReply("   ", "Reply") }
+        expectBlankRejection { gql.addPullRequestReviewThreadReply("PRRT_1", "") }
+        expectBlankRejection { gql.addPullRequestReviewThreadReply("PRRT_1", "   \n") }
+        expectBlankRejection { gql.resolveReviewThread("") }
+        expectBlankRejection { gql.resolveReviewThread("  ") }
+        expectBlankRejection { gql.unresolveReviewThread("") }
+        expectBlankRejection { gql.updateIssueOrPullContent("", IssueOrPullKind.ISSUE, "Title", "Body") }
+        expectBlankRejection { gql.updateIssueOrPullContent("  ", IssueOrPullKind.PULL_REQUEST, "Title", "Body") }
+        expectBlankRejection { gql.updateIssueOrPullContent("ISSUE_10", IssueOrPullKind.ISSUE, "", "Body") }
+        expectBlankRejection { gql.updateIssueOrPullContent("ISSUE_10", IssueOrPullKind.ISSUE, "   ", "Body") }
+        assertEquals(0, requests)
+
+        gql.updateIssueOrPullContent("ISSUE_10", IssueOrPullKind.ISSUE, "Title", "")
+        assertEquals(1, requests)
+        assertEquals("", lastUpdateBody)
+        gql.updateIssueOrPullContent("PR_20", IssueOrPullKind.PULL_REQUEST, "Title", "")
+        assertEquals(2, requests)
+        assertEquals("", lastUpdateBody)
+    }
+
+    @Test
+    fun repositoryMutationFailuresPreserveCachedSyncDetailAndListState() = runTest {
+        var failureMode: String? = null
+        var syncRequests = 0
+        val graphqlHeaders = headersOf(HttpHeaders.ContentType, "application/json")
+        val engine = MockEngine { request ->
+            assertEquals("/graphql", request.url.encodedPath)
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            val isMutation = listOf(
+                "addPullRequestReviewThreadReply",
+                "resolveReviewThread",
+                "unresolveReviewThread",
+                "updateIssue(",
+                "updatePullRequest("
+            ).any { query.contains(it) }
+            if (isMutation && failureMode != null) {
+                when (failureMode) {
+                    "http403" -> respond("""{ "message": "Forbidden" }""", HttpStatusCode.Forbidden, graphqlHeaders)
+                    "http500" -> respond("""{ "message": "Server error" }""", HttpStatusCode.InternalServerError, graphqlHeaders)
+                    "graphql" -> respond(
+                        """{ "errors": [{ "message": "Forbidden mutation" }] }""",
+                        HttpStatusCode.OK,
+                        graphqlHeaders
+                    )
+                    "nullPayload" -> respond(
+                        """
+                        {
+                          "data": {
+                            "addPullRequestReviewThreadReply": null,
+                            "resolveReviewThread": null,
+                            "unresolveReviewThread": null,
+                            "updateIssue": null,
+                            "updatePullRequest": null
+                          }
+                        }
+                        """.trimIndent(),
+                        HttpStatusCode.OK,
+                        graphqlHeaders
+                    )
+                    else -> error("Unknown failure mode: $failureMode")
+                }
+            } else {
+                when {
+                    query.contains("reviewThreads") && query.contains("viewerViewedState") -> {
+                        syncRequests++
+                        respond(
+                            content = """
+                                {
+                                  "data": {
+                                    "repository": {
+                                      "pullRequest": {
+                                        "files": {
+                                          "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                          "nodes": [{ "path": "src/A.kt", "viewerViewedState": "UNVIEWED" }]
+                                        },
+                                        "reviews": { "nodes": [] },
+                                        "reviewThreads": {
+                                          "nodes": [{
+                                            "id": "PRRT_1",
+                                            "path": "src/A.kt",
+                                            "line": 12,
+                                            "originalLine": 12,
+                                            "startLine": null,
+                                            "diffSide": "RIGHT",
+                                            "subjectType": "LINE",
+                                            "isResolved": false,
+                                            "isOutdated": false,
+                                            "viewerCanReply": true,
+                                            "viewerCanResolve": true,
+                                            "viewerCanUnresolve": true,
+                                            "comments": {
+                                              "nodes": [{
+                                                "id": "PRC_1",
+                                                "body": "Original comment",
+                                                "createdAt": "2026-12-19T00:00:00Z",
+                                                "state": "SUBMITTED",
+                                                "viewerCanUpdate": false,
+                                                "viewerCanDelete": false,
+                                                "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                                                "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                                              }]
+                                            }
+                                          }]
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                            """.trimIndent(),
+                            status = HttpStatusCode.OK,
+                            headers = graphqlHeaders
+                        )
+                    }
+
+                    query.contains("issueOrPullRequest(number: 10)") -> respond(
+                        content = """
+                            {
+                              "data": {
+                                "repository": {
+                                  "viewerPermission": "WRITE",
+                                  "mergeCommitAllowed": true,
+                                  "squashMergeAllowed": true,
+                                  "rebaseMergeAllowed": true,
+                                  "issueOrPullRequest": {
+                                    "__typename": "Issue",
+                                    "id": "ISSUE_10",
+                                    "number": 10,
+                                    "title": "Cached issue",
+                                    "body": "Cached issue body",
+                                    "state": "OPEN",
+                                    "url": "https://github.com/octo/app/issues/10",
+                                    "viewerCanUpdate": true,
+                                    "createdAt": "2026-12-01T00:00:00Z",
+                                    "updatedAt": "2026-12-02T00:00:00Z",
+                                    "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                                    "labels": { "nodes": [] },
+                                    "assignees": { "nodes": [] },
+                                    "milestone": null,
+                                    "reactionGroups": [],
+                                    "timelineItems": { "nodes": [] }
+                                  }
+                                }
+                              }
+                            }
+                        """.trimIndent(),
+                        status = HttpStatusCode.OK,
+                        headers = graphqlHeaders
+                    )
+
+                    query.contains("issueOrPullRequest(number: 20)") -> respond(
+                        content = """
+                            {
+                              "data": {
+                                "repository": {
+                                  "viewerPermission": "WRITE",
+                                  "mergeCommitAllowed": true,
+                                  "squashMergeAllowed": true,
+                                  "rebaseMergeAllowed": true,
+                                  "issueOrPullRequest": {
+                                    "__typename": "PullRequest",
+                                    "id": "PR_20",
+                                    "number": 20,
+                                    "title": "Cached PR",
+                                    "body": "Cached PR body",
+                                    "state": "OPEN",
+                                    "isDraft": false,
+                                    "url": "https://github.com/octo/app/pull/20",
+                                    "viewerCanUpdate": true,
+                                    "createdAt": "2026-12-01T00:00:00Z",
+                                    "updatedAt": "2026-12-02T00:00:00Z",
+                                    "headRefName": "feat/change",
+                                    "headRefOid": "sha20",
+                                    "headRepository": { "name": "app", "owner": { "login": "octo" } },
+                                    "baseRefName": "main",
+                                    "additions": 3,
+                                    "deletions": 1,
+                                    "changedFiles": 1,
+                                    "mergeable": "MERGEABLE",
+                                    "mergeStateStatus": "CLEAN",
+                                    "reviewDecision": null,
+                                    "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                                    "labels": { "nodes": [] },
+                                    "assignees": { "nodes": [] },
+                                    "reviewRequests": { "nodes": [] },
+                                    "milestone": null,
+                                    "reactionGroups": [],
+                                    "commits": { "nodes": [] },
+                                    "timelineItems": { "nodes": [] }
+                                  }
+                                }
+                              }
+                            }
+                        """.trimIndent(),
+                        status = HttpStatusCode.OK,
+                        headers = graphqlHeaders
+                    )
+
+                    query.contains("search(query:") -> respond(
+                        """{ "data": { "search": { "nodes": [] } } }""",
+                        HttpStatusCode.OK,
+                        graphqlHeaders
+                    )
+
+                    query.contains("issues(first: 30") -> respond(
+                        """{ "data": { "repository": { "issues": { "nodes": [] } } } }""",
+                        HttpStatusCode.OK,
+                        graphqlHeaders
+                    )
+
+                    else -> error("Unexpected GraphQL query: $query")
+                }
+            }
+        }
+        val repo = createRepository(engine)
+
+        val seededSync = repo.getPullReviewSyncState("octo", "app", 74).getOrThrow()
+        val seededIssue = repo.getIssueOrPullDetail("octo", "app", 10).getOrThrow()
+        val seededPr = repo.getIssueOrPullDetail("octo", "app", 20).getOrThrow()
+        val seededMyIssues = repo.getMyIssuesAndPulls(IssueFilterPreset.CREATED, "reviewer").getOrThrow()
+        val seededRepoIssues = repo.getRepoIssuesOrPulls("octo", "app", pullRequests = false).getOrThrow()
+        assertEquals(1, syncRequests)
+        assertEquals("Cached issue", seededIssue.title)
+        assertEquals("Cached PR", seededPr.title)
+
+        val failuresByMode = listOf(
+            "http403" to 403,
+            "http500" to 500,
+            "graphql" to 422,
+            "nullPayload" to 422
+        )
+        for ((mode, expectedStatus) in failuresByMode) {
+            failureMode = mode
+            val results = listOf(
+                repo.replyToPullReviewThread("octo", "app", 74, "PRRT_1", "Reply"),
+                repo.resolvePullReviewThread("octo", "app", 74, "PRRT_1"),
+                repo.unresolvePullReviewThread("octo", "app", 74, "PRRT_1"),
+                repo.updateIssueOrPullContent(
+                    "octo", "app", 10, "ISSUE_10", IssueOrPullKind.ISSUE, "New", "Body"
+                ),
+                repo.updateIssueOrPullContent(
+                    "octo", "app", 20, "PR_20", IssueOrPullKind.PULL_REQUEST, "New", "Body"
+                )
+            )
+            results.forEach { result ->
+                assertTrue(result.isFailure, "Expected failure in mode $mode")
+                val error = assertNotNull(
+                    result.exceptionOrNull() as? GitHubApiException,
+                    "Expected GitHubApiException in mode $mode, got ${result.exceptionOrNull()}"
+                )
+                assertEquals(expectedStatus, error.statusCode, "Unexpected status in mode $mode")
+            }
+            assertEquals(seededSync, repo.peekPullReviewSyncState("octo", "app", 74), "sync cache changed in $mode")
+            assertEquals(seededIssue, repo.peekIssueOrPullDetail("octo", "app", 10), "issue detail cache changed in $mode")
+            assertEquals(seededPr, repo.peekIssueOrPullDetail("octo", "app", 20), "PR detail cache changed in $mode")
+            assertEquals(
+                seededMyIssues,
+                repo.peekMyIssuesAndPulls(IssueFilterPreset.CREATED, "reviewer"),
+                "my issues cache changed in $mode"
+            )
+            assertEquals(
+                seededRepoIssues,
+                repo.peekRepoIssuesOrPulls("octo", "app", pullRequests = false),
+                "repo issues cache changed in $mode"
+            )
+        }
+    }
+
+    @Test
+    fun forgejoAndLocalRejectNewGitHubOnlyMutationsWith501AndNoNetworkCalls() = runTest {
         var requests = 0
         val engine = MockEngine {
             requests++
             respond("{}", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
         }
-        val repo = createRepository(
-            engine = engine,
-            session = AuthSession(
+        val sessions = listOf(
+            AuthSession(
                 accessToken = "fg_token",
                 userLogin = "jdoe",
                 providerType = ProviderType.FORGEJO_GITEA,
                 baseUrl = "https://codeberg.org",
                 apiBaseUrl = "https://codeberg.org/api/v1"
+            ),
+            AuthSession(
+                accessToken = "local_token",
+                userLogin = "localuser",
+                providerType = ProviderType.LOCAL,
+                baseUrl = "",
+                apiBaseUrl = ""
             )
         )
 
-        assertTrue(repo.replyToPullReviewThread("jdoe", "demo", 1, "PRRT_1", "Reply").isFailure)
-        assertTrue(repo.resolvePullReviewThread("jdoe", "demo", 1, "PRRT_1").isFailure)
-        assertTrue(repo.unresolvePullReviewThread("jdoe", "demo", 1, "PRRT_1").isFailure)
-        assertTrue(
-            repo.updateIssueOrPullContent(
-                "jdoe", "demo", 1, "ISSUE_1", IssueOrPullKind.ISSUE, "Title", "Body"
-            ).isFailure
-        )
+        for (session in sessions) {
+            val repo = createRepository(engine = engine, session = session)
+            val failures = listOf(
+                repo.replyToPullReviewThread("jdoe", "demo", 1, "PRRT_1", "Reply"),
+                repo.resolvePullReviewThread("jdoe", "demo", 1, "PRRT_1"),
+                repo.unresolvePullReviewThread("jdoe", "demo", 1, "PRRT_1"),
+                repo.updateIssueOrPullContent(
+                    "jdoe", "demo", 1, "ISSUE_1", IssueOrPullKind.ISSUE, "Title", "Body"
+                ),
+                repo.updateIssueOrPullContent(
+                    "jdoe", "demo", 2, "PR_2", IssueOrPullKind.PULL_REQUEST, "Title", "Body"
+                )
+            )
+            failures.forEach { result ->
+                assertTrue(result.isFailure, "Expected failure for ${session.providerType}")
+                val error = assertNotNull(
+                    result.exceptionOrNull() as? GitHubApiException,
+                    "Expected GitHubApiException for ${session.providerType}"
+                )
+                assertEquals(501, error.statusCode, "Expected synthetic 501 for ${session.providerType}")
+            }
+        }
         assertEquals(0, requests)
     }
 }

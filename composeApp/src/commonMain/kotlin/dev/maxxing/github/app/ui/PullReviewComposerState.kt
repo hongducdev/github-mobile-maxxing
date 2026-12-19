@@ -87,13 +87,15 @@ internal data class ReviewThreadReplyState(
     val isSubmitting: Boolean = false,
     val errorMessage: String? = null
 ) {
-    val canSubmit: Boolean get() = threadId != null && body.isNotBlank() && !isSubmitting
+    val canSubmit: Boolean get() = !threadId.isNullOrBlank() && body.isNotBlank() && !isSubmitting
 
-    fun open(threadId: String): ReviewThreadReplyState =
-        if (isSubmitting || this.threadId == threadId) this else ReviewThreadReplyState(threadId = threadId)
+    fun open(threadId: String): ReviewThreadReplyState {
+        if (threadId.isBlank()) return this
+        return if (isSubmitting || this.threadId == threadId) this else ReviewThreadReplyState(threadId = threadId)
+    }
 
     fun updateBody(value: String): ReviewThreadReplyState {
-        if (threadId == null || isSubmitting) return this
+        if (threadId.isNullOrBlank() || isSubmitting) return this
         return copy(body = value, errorMessage = null)
     }
 
@@ -103,21 +105,43 @@ internal data class ReviewThreadReplyState(
     }
 
     fun failSubmit(message: String): ReviewThreadReplyState {
-        if (threadId == null) return this
+        if (threadId.isNullOrBlank()) return this
         return copy(isSubmitting = false, errorMessage = message)
     }
 
     fun succeedSubmit(): ReviewThreadReplyState = ReviewThreadReplyState()
 
     fun cancel(): ReviewThreadReplyState {
-        if (threadId == null || isSubmitting) return this
+        if (threadId.isNullOrBlank() || isSubmitting) return this
         return ReviewThreadReplyState()
     }
+}
+
+internal enum class ReviewModeBackAction {
+    NONE,
+    CANCEL_REPLY,
+    DISMISS
+}
+
+/**
+ * Decides what system back should do in Review Mode. An open inline reply composer takes
+ * precedence over closing the whole screen; while submitting it consumes back without
+ * cancelling the in-flight reply.
+ */
+internal fun reviewModeBackAction(
+    hasBlockingOverlay: Boolean,
+    replyState: ReviewThreadReplyState
+): ReviewModeBackAction = when {
+    hasBlockingOverlay -> ReviewModeBackAction.NONE
+    replyState.threadId != null && replyState.isSubmitting -> ReviewModeBackAction.NONE
+    replyState.threadId != null -> ReviewModeBackAction.CANCEL_REPLY
+    else -> ReviewModeBackAction.DISMISS
 }
 
 internal data class ReviewThreadActions(
     val enabled: Boolean,
     val busyThreadId: String? = null,
+    val resolvingThreadId: String? = null,
     val globalBusy: Boolean = false,
     val replyState: ReviewThreadReplyState = ReviewThreadReplyState(),
     val onReplyClick: (PullReviewThread) -> Unit = {},
