@@ -1058,6 +1058,7 @@ class PullReviewActionsControllerTest {
         val refreshedComment = comment("c2", body = "Reply body", isPending = true)
         var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         var liveState = PullReviewSyncState(threads = listOf(targetThread))
         var pending: Map<String, List<PullReviewComment>> = emptyMap()
         val messages = mutableListOf<String>()
@@ -1082,13 +1083,12 @@ class PullReviewActionsControllerTest {
         val controller = ThreadReplySubmissionController(
             source = source,
             session = session,
+            gate = mutationGate,
             canManageThreads = { true },
-            isActionBusy = { actionBusy },
             currentState = { liveState },
             pendingLocalReplies = { pending },
             getReplyUi = { replyUi },
             setReplyUi = { replyUi = it },
-            setActionBusy = { actionBusy = it },
             errorMessage = { it.message ?: "reply failed" },
             syncErrorMessage = { it.message ?: "sync failed" },
             interruptedMessage = "interrupted",
@@ -1137,18 +1137,18 @@ class PullReviewActionsControllerTest {
         val targetThread = thread(canReply = true)
         var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         val messages = mutableListOf<String>()
         source.replyResult = { _, _ -> throw IllegalStateException("network boom") }
         val controller = ThreadReplySubmissionController(
             source = source,
             session = session,
+            gate = mutationGate,
             canManageThreads = { true },
-            isActionBusy = { actionBusy },
             currentState = { PullReviewSyncState(threads = listOf(targetThread)) },
             pendingLocalReplies = { emptyMap() },
             getReplyUi = { replyUi },
             setReplyUi = { replyUi = it },
-            setActionBusy = { actionBusy = it },
             errorMessage = { it.message ?: "reply failed" },
             syncErrorMessage = { it.message ?: "sync failed" },
             interruptedMessage = "interrupted",
@@ -1179,18 +1179,18 @@ class PullReviewActionsControllerTest {
         val targetThread = thread(canReply = true)
         var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         val gate = CompletableDeferred<Result<PullReviewComment>>()
         source.replyResult = { _, _ -> gate.await() }
         val controller = ThreadReplySubmissionController(
             source = source,
             session = session,
+            gate = mutationGate,
             canManageThreads = { true },
-            isActionBusy = { actionBusy },
             currentState = { PullReviewSyncState(threads = listOf(targetThread)) },
             pendingLocalReplies = { emptyMap() },
             getReplyUi = { replyUi },
             setReplyUi = { replyUi = it },
-            setActionBusy = { actionBusy = it },
             errorMessage = { it.message ?: "reply failed" },
             syncErrorMessage = { it.message ?: "sync failed" },
             interruptedMessage = "interrupted",
@@ -1215,18 +1215,17 @@ class PullReviewActionsControllerTest {
     @Test
     fun reviewModeCanDismissRequiresNoInFlightMutations() {
         val idle = ThreadReplyUiState()
-        assertTrue(reviewModeCanDismiss(false, null, idle, 0))
-        assertFalse(reviewModeCanDismiss(true, null, idle, 0))
-        assertFalse(reviewModeCanDismiss(false, "PRRT_1", idle, 0))
-        assertFalse(reviewModeCanDismiss(false, null, idle, 1))
+        assertTrue(reviewModeCanDismiss(false, null, idle))
+        assertFalse(reviewModeCanDismiss(true, null, idle))
+        assertFalse(reviewModeCanDismiss(false, "PRRT_1", idle))
         assertFalse(
-            reviewModeCanDismiss(false, null, idle.copy(busyThreadId = "PRRT_1", isSubmitting = false), 0)
+            reviewModeCanDismiss(false, null, idle.copy(busyThreadId = "PRRT_1", isSubmitting = false))
         )
         val submitting = assertNotNull(
             idle.open("PRRT_1").updateBody("Draft").startSubmit(thread(canReply = true), canManageThreads = true)
         )
-        assertFalse(reviewModeCanDismiss(false, null, submitting, 0))
-        assertTrue(reviewModeCanDismiss(false, null, idle, 0))
+        assertFalse(reviewModeCanDismiss(false, null, submitting))
+        assertTrue(reviewModeCanDismiss(false, null, idle))
     }
 
     @Test
@@ -1326,29 +1325,32 @@ class PullReviewActionsControllerTest {
         var localState = preState
         var parentState: PullReviewSyncState? = null
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         val events = mutableListOf<String>()
         var afterRefreshCount = 0
         val controller = ReviewMutationRefreshController(
             coordinator = coordinator,
+            gate = mutationGate,
             currentState = { localState },
             pendingLocalReplies = { emptyMap() },
             applyOutcome = { outcome ->
                 assertNull(outcome.error)
                 localState = outcome.state
                 parentState = outcome.state
-            },
-            setActionBusy = { actionBusy = it }
+            }
         )
 
-        val job = controller.launch(
-            scope = this,
-            mutation = { Result.success(Unit) },
-            onSuccess = { events += "submitted" },
-            onFailure = { error("mutation must not fail") },
-            onAfterRefresh = {
-                afterRefreshCount += 1
-                events += "detail-reload"
-            }
+        val job = assertNotNull(
+            controller.launch(
+                scope = this,
+                mutation = { Result.success(Unit) },
+                onSuccess = { events += "submitted" },
+                onFailure = { error("mutation must not fail") },
+                onAfterRefresh = {
+                    afterRefreshCount += 1
+                    events += "detail-reload"
+                }
+            )
         )
 
         // Busy is claimed synchronously before the coroutine starts.
@@ -1396,27 +1398,29 @@ class PullReviewActionsControllerTest {
         var localState = PullReviewSyncState(threads = listOf(thread(comments = listOf(comment("old")))))
         var parentState: PullReviewSyncState? = null
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         val applied = mutableListOf<PullReviewSyncState>()
         val deleted = mutableListOf<String>()
-        val errors = mutableListOf<String>()
         var afterRefresh = 0
         val controller = ReviewMutationRefreshController(
             coordinator = coordinator,
+            gate = mutationGate,
             currentState = { localState },
             pendingLocalReplies = { emptyMap() },
-            applyOutcome = { outcome -> applied += outcome.state },
-            setActionBusy = { actionBusy = it }
+            applyOutcome = { outcome -> applied += outcome.state }
         )
 
-        val job = controller.launch(
-            scope = this,
-            mutation = { Result.success("deleted-comment") },
-            onSuccess = { value ->
-                deleted += value
-                localState = localState.copy(threads = listOf(thread(comments = listOf(comment("old")))))
-            },
-            onFailure = { error("pending delete must succeed") },
-            onAfterRefresh = { afterRefresh += 1 }
+        val job = assertNotNull(
+            controller.launch(
+                scope = this,
+                mutation = { Result.success("deleted-comment") },
+                onSuccess = { value ->
+                    deleted += value
+                    localState = localState.copy(threads = listOf(thread(comments = listOf(comment("old")))))
+                },
+                onFailure = { error("pending delete must succeed") },
+                onAfterRefresh = { afterRefresh += 1 }
+            )
         )
         runCurrent()
         assertEquals(1, coordinator.activeRequests)
@@ -1436,7 +1440,6 @@ class PullReviewActionsControllerTest {
         job.join()
 
         assertTrue(applied.isEmpty(), "Superseded stale refresh must not be applied")
-        assertTrue(errors.isEmpty())
         assertEquals(newerState, parentState)
         assertFalse(actionBusy)
         assertFalse(controller.isBusy)
@@ -1452,22 +1455,25 @@ class PullReviewActionsControllerTest {
         val source = FakePullReviewActionsSource()
         val coordinator = ReviewSyncRefreshCoordinator(session, source)
         var actionBusy = false
+        val mutationGate = ReviewMutationGate { actionBusy = it }
         val errors = mutableListOf<Throwable>()
         var afterRefresh = 0
         val controller = ReviewMutationRefreshController(
             coordinator = coordinator,
+            gate = mutationGate,
             currentState = { PullReviewSyncState() },
             pendingLocalReplies = { emptyMap() },
-            applyOutcome = { error("no refresh outcome expected") },
-            setActionBusy = { actionBusy = it }
+            applyOutcome = { error("no refresh outcome expected") }
         )
 
-        val failed = controller.launch<Unit>(
-            scope = this,
-            mutation = { Result.failure(IllegalStateException("HTTP 403")) },
-            onSuccess = { error("success must not run") },
-            onFailure = { errors += it },
-            onAfterRefresh = { afterRefresh += 1 }
+        val failed = assertNotNull(
+            controller.launch<Unit>(
+                scope = this,
+                mutation = { Result.failure(IllegalStateException("HTTP 403")) },
+                onSuccess = { error("success must not run") },
+                onFailure = { errors += it },
+                onAfterRefresh = { afterRefresh += 1 }
+            )
         )
         failed.join()
         assertEquals("HTTP 403", errors.single().message)
@@ -1477,14 +1483,30 @@ class PullReviewActionsControllerTest {
         assertTrue(reviewModeCanDismiss(actionBusy, null, ThreadReplyUiState()))
         assertEquals(0, coordinator.activeRequests)
 
+        val thrown = assertNotNull(
+            controller.launch<Unit>(
+                scope = this,
+                mutation = { throw IllegalStateException("thrown boom") },
+                onSuccess = { error("success must not run") },
+                onFailure = { errors += it }
+            )
+        )
+        thrown.join()
+        assertEquals("thrown boom", errors.last().message)
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertEquals(0, coordinator.activeRequests)
+
         val gate = CompletableDeferred<Result<PullReviewSyncState>>()
         source.fetchSync = { gate.await() }
-        val cancelled = controller.launch(
-            scope = this,
-            mutation = { Result.success(Unit) },
-            onSuccess = {},
-            onFailure = { error("cancellation must not report a mutation failure") },
-            onAfterRefresh = { error("cancelled refresh must not run after-refresh") }
+        val cancelled = assertNotNull(
+            controller.launch(
+                scope = this,
+                mutation = { Result.success(Unit) },
+                onSuccess = {},
+                onFailure = { error("cancellation must not report a mutation failure") },
+                onAfterRefresh = { error("cancelled refresh must not run after-refresh") }
+            )
         )
         runCurrent()
         assertTrue(actionBusy)
@@ -1701,9 +1723,426 @@ class PullReviewActionsControllerTest {
     }
 
     @Test
-    fun markViewedStartsOnlyWhenNoMutationInFlight() {
-        assertTrue(canStartFileViewedMutation(actionBusy = false, viewedMutationsInFlight = 0))
-        assertFalse(canStartFileViewedMutation(actionBusy = true, viewedMutationsInFlight = 0))
-        assertFalse(canStartFileViewedMutation(actionBusy = false, viewedMutationsInFlight = 1))
+    fun mutationGateRejectsOverlappingLaunchesAndReleasesOnlyOwnClaim() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        val busyHistory = mutableListOf<Boolean>()
+        var actionBusy = false
+        val gate = ReviewMutationGate { busy ->
+            actionBusy = busy
+            busyHistory += busy
+        }
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            gate = gate,
+            currentState = { PullReviewSyncState() },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = {}
+        )
+        val mutationGate = CompletableDeferred<Result<Unit>>()
+        var mutationCalls = 0
+        val first = assertNotNull(
+            controller.launch(
+                scope = this,
+                mutation = {
+                    mutationCalls += 1
+                    mutationGate.await()
+                },
+                onSuccess = {},
+                onFailure = { error("first mutation must succeed") }
+            )
+        )
+        assertTrue(actionBusy)
+        assertTrue(controller.isBusy)
+        val second = controller.launch(
+            scope = this,
+            mutation = {
+                mutationCalls += 1
+                Result.success(Unit)
+            },
+            onSuccess = {},
+            onFailure = { error("overlapping launch must be rejected synchronously") }
+        )
+        assertNull(second, "Overlapping launch must be rejected synchronously")
+        assertTrue(actionBusy)
+        assertTrue(controller.isBusy)
+
+        runCurrent()
+        assertEquals(1, mutationCalls, "Only the claimed mutation may run")
+        mutationGate.complete(Result.success(Unit))
+        first.join()
+        assertFalse(actionBusy)
+        assertFalse(controller.isBusy)
+        assertEquals(listOf(true, false), busyHistory)
+        assertEquals(0, coordinator.activeRequests)
+    }
+
+    @Test
+    fun legacyReplyCannotClearAnotherActiveFlowBusy() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var actionBusy = false
+        val gate = ReviewMutationGate { actionBusy = it }
+        val mutationController = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            gate = gate,
+            currentState = { PullReviewSyncState() },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = {}
+        )
+        val targetThread = thread(canReply = true)
+        var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
+        val replyController = ThreadReplySubmissionController(
+            source = source,
+            session = session,
+            gate = gate,
+            canManageThreads = { true },
+            currentState = { PullReviewSyncState(threads = listOf(targetThread)) },
+            pendingLocalReplies = { emptyMap() },
+            getReplyUi = { replyUi },
+            setReplyUi = { replyUi = it },
+            errorMessage = { it.message ?: "reply failed" },
+            syncErrorMessage = { it.message ?: "sync failed" },
+            interruptedMessage = "interrupted",
+            onPosted = { error("must not post") },
+            onPostedMessage = { error("must not post") },
+            onReplyError = {},
+            onSyncError = {}
+        )
+        val blocking = CompletableDeferred<Result<Unit>>()
+        val active = assertNotNull(
+            mutationController.launch(
+                scope = this,
+                mutation = { blocking.await() },
+                onSuccess = {},
+                onFailure = { error("active mutation must succeed") }
+            )
+        )
+        assertTrue(actionBusy)
+        assertNull(replyController.claim(targetThread), "Reply must not start while another flow owns the gate")
+        assertFalse(replyUi.isSubmitting)
+        assertTrue(actionBusy, "Rejected reply claim must not clear another flow's busy state")
+        assertTrue(gate.isBusy)
+
+        blocking.complete(Result.success(Unit))
+        active.join()
+        assertFalse(actionBusy)
+        assertFalse(gate.isBusy)
+
+        // Legacy reply itself owns and releases the shared gate on exceptional exit.
+        source.replyResult = { _, _ -> throw IllegalStateException("boom") }
+        val claim = assertNotNull(replyController.claim(targetThread))
+        assertTrue(actionBusy)
+        replyController.execute(targetThread, claim)
+        assertFalse(actionBusy)
+        assertFalse(gate.isBusy)
+    }
+
+    @Test
+    fun resolutionControllerRejectsWhileAnotherFlowBusyAndReleasesOwnGate() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var actionBusy = false
+        val gate = ReviewMutationGate { actionBusy = it }
+        val mutationController = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            gate = gate,
+            currentState = { PullReviewSyncState() },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = {}
+        )
+        val targetThread = thread(canReply = true, canResolve = true)
+        var resolvingThreadId: String? = null
+        val outcomes = mutableListOf<ThreadResolutionOutcome>()
+        var liveState = PullReviewSyncState(threads = listOf(targetThread))
+        source.fetchSync = {
+            Result.success(liveState.copy(threads = liveState.threads.map { it.copy(isResolved = true) }))
+        }
+        val resolutionController = ThreadResolutionSubmissionController(
+            source = source,
+            session = session,
+            gate = gate,
+            canManageThreads = { true },
+            currentState = { liveState },
+            pendingLocalReplies = { emptyMap() },
+            setResolvingThreadId = { resolvingThreadId = it },
+            onOutcome = { outcome ->
+                outcomes += outcome
+                liveState = outcome.resolveState(liveState)
+            },
+            onError = { error("unexpected resolution error") }
+        )
+        val blocking = CompletableDeferred<Result<Unit>>()
+        val active = assertNotNull(
+            mutationController.launch(
+                scope = this,
+                mutation = { blocking.await() },
+                onSuccess = {},
+                onFailure = { error("active mutation must succeed") }
+            )
+        )
+        assertFalse(resolutionController.claim(targetThread))
+        assertNull(resolvingThreadId)
+        assertTrue(actionBusy, "Rejected resolve must not clear another flow's busy state")
+        assertTrue(gate.isBusy)
+
+        blocking.complete(Result.success(Unit))
+        active.join()
+        assertFalse(actionBusy)
+
+        assertTrue(resolutionController.claim(targetThread))
+        assertEquals(targetThread.id, resolvingThreadId)
+        assertTrue(actionBusy)
+        resolutionController.execute(targetThread)
+        assertNull(resolvingThreadId)
+        assertFalse(actionBusy)
+        assertFalse(gate.isBusy)
+        assertEquals(1, outcomes.size)
+        assertTrue(outcomes.single().isResolved == true)
+        assertTrue(liveState.threads.single().isResolved)
+    }
+
+    @Test
+    fun pendingCommentActionRechecksLivePermissionAndBusyBeforeAnyNetwork() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var actionBusy = false
+        val gate = ReviewMutationGate { actionBusy = it }
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            gate = gate,
+            currentState = { PullReviewSyncState() },
+            pendingLocalReplies = { emptyMap() },
+            applyOutcome = {}
+        )
+        val editableComment = comment("draft-1", body = "Draft", isPending = true).copy(
+            viewerCanUpdate = true,
+            viewerCanDelete = true
+        )
+        val pendingReview = PendingPullReview(
+            id = "PRR_pending",
+            viewerCanUpdate = true,
+            viewerCanDelete = true,
+            comments = listOf(editableComment)
+        )
+        val allowedState = PullReviewSyncState(pendingReview = pendingReview)
+        val revokedEditState = allowedState.copy(
+            pendingReview = pendingReview.copy(
+                comments = listOf(editableComment.copy(viewerCanUpdate = false))
+            )
+        )
+        val revokedDeleteState = allowedState.copy(
+            pendingReview = pendingReview.copy(
+                comments = listOf(editableComment.copy(viewerCanDelete = false))
+            )
+        )
+        val revokedReviewState = allowedState.copy(
+            pendingReview = pendingReview.copy(viewerCanDelete = false)
+        )
+        val missingState = PullReviewSyncState(pendingReview = pendingReview.copy(comments = emptyList()))
+
+        var mutationCalls = 0
+        val rejected = mutableListOf<PendingCommentActionCheck>()
+        val succeeded = mutableListOf<String>()
+        val testScope = this
+
+        suspend fun runAction(
+            state: PullReviewSyncState,
+            commentId: String,
+            action: PendingCommentAction
+        ) {
+            val job = launchPendingCommentAction(
+                scope = testScope,
+                controller = controller,
+                state = { state },
+                commentId = commentId,
+                action = action,
+                onRejected = { rejected += it },
+                mutation = { live ->
+                    mutationCalls += 1
+                    Result.success(live.id)
+                },
+                onSuccess = { succeeded += it },
+                onFailure = { error("unexpected mutation failure") }
+            )
+            job?.join()
+        }
+
+        // Revoked/missing/blank ids must reject with zero network calls.
+        val rejectedJob = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { revokedEditState },
+            commentId = "draft-1",
+            action = PendingCommentAction.EDIT,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("revoked edit must not run network") }
+        )
+        assertNull(rejectedJob)
+        assertEquals(PendingCommentActionCheck.Revoked, rejected.last())
+        assertEquals(0, mutationCalls)
+
+        val deleteRejected = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { revokedDeleteState },
+            commentId = "draft-1",
+            action = PendingCommentAction.DELETE,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("revoked delete must not run network") }
+        )
+        assertNull(deleteRejected)
+        assertEquals(PendingCommentActionCheck.Revoked, rejected.last())
+        assertEquals(0, mutationCalls)
+
+        val reviewRevoked = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { revokedReviewState },
+            commentId = "draft-1",
+            action = PendingCommentAction.DELETE,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("review-revoked delete must not run network") }
+        )
+        assertNull(reviewRevoked)
+        assertEquals(PendingCommentActionCheck.Revoked, rejected.last())
+        assertEquals(0, mutationCalls)
+
+        val missing = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { missingState },
+            commentId = "draft-1",
+            action = PendingCommentAction.DELETE,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("missing comment must not run network") }
+        )
+        assertNull(missing)
+        assertEquals(PendingCommentActionCheck.NotFound, rejected.last())
+        assertEquals(0, mutationCalls)
+
+        val blankId = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { allowedState },
+            commentId = " ",
+            action = PendingCommentAction.EDIT,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("blank id must not run network") }
+        )
+        assertNull(blankId)
+        assertEquals(PendingCommentActionCheck.NotFound, rejected.last())
+        assertEquals(0, mutationCalls)
+
+        // Authorized edit/delete each execute once with the live pending comment.
+        runAction(allowedState, "draft-1", PendingCommentAction.EDIT)
+        runAction(allowedState, "draft-1", PendingCommentAction.DELETE)
+        assertEquals(2, mutationCalls)
+        assertEquals(listOf("draft-1", "draft-1"), succeeded)
+        assertFalse(actionBusy)
+
+        // Busy rejection happens before permission validation and network.
+        val blocker = CompletableDeferred<Result<Unit>>()
+        val active = assertNotNull(
+            controller.launch(
+                scope = testScope,
+                mutation = { blocker.await() },
+                onSuccess = {},
+                onFailure = { error("blocking mutation must succeed") }
+            )
+        )
+        val whileBusy = launchPendingCommentAction(
+            scope = testScope,
+            controller = controller,
+            state = { allowedState },
+            commentId = "draft-1",
+            action = PendingCommentAction.EDIT,
+            onRejected = { rejected += it },
+            mutation = { mutationCalls += 1; Result.success(Unit) },
+            onSuccess = {},
+            onFailure = { error("busy action must not run network") }
+        )
+        assertNull(whileBusy)
+        assertEquals(PendingCommentActionCheck.Busy, rejected.last())
+        assertEquals(2, mutationCalls)
+        blocker.complete(Result.success(Unit))
+        active.join()
+        assertFalse(actionBusy)
+    }
+
+    @Test
+    fun markViewedSuccessPreservesThirdViewedStateAndOldFailureDoesNotClobberNewerToggle() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var liveState = PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED))
+        val change = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = change.optimisticState
+        source.fetchSync = {
+            Result.success(
+                PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.DISMISSED))
+            )
+        }
+        val published = mutableListOf<PullReviewSyncState>()
+        val result = executeFileViewedMutation(
+            pullRequestId = "PR_1",
+            change = change,
+            currentState = { liveState },
+            pendingLocalReplies = { emptyMap() },
+            applyState = { liveState = it },
+            publishState = { published += it },
+            source = source,
+            session = session,
+            coordinator = coordinator,
+            onViewedError = { error("unexpected viewed error") },
+            onSyncError = { error("unexpected sync error") }
+        )
+        assertTrue(result.succeeded)
+        assertTrue(result.refreshApplied)
+        assertEquals(FileViewedState.DISMISSED, liveState.viewedStates["src/A.kt"])
+        assertEquals(FileViewedState.DISMISSED, published.last().viewedStates["src/A.kt"])
+
+        // Older same-file toggle fails after a newer toggle was registered: no revert/no refresh.
+        val session2 = ReviewSyncSession()
+        val live2 = PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.VIEWED))
+        val older = beginFileViewedMutation(live2, "src/A.kt", nextViewed = false, session = session2)
+        val newer = beginFileViewedMutation(older.optimisticState, "src/A.kt", nextViewed = true, session = session2)
+        var live3 = newer.optimisticState
+        var fetchCalls = 0
+        source.setViewedResult = { _, _, _ -> Result.failure(IllegalStateException("403")) }
+        source.fetchSync = {
+            fetchCalls += 1
+            Result.success(PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.VIEWED)))
+        }
+        val olderResult = executeFileViewedMutation(
+            pullRequestId = "PR_1",
+            change = older,
+            currentState = { live3 },
+            pendingLocalReplies = { emptyMap() },
+            applyState = { live3 = it },
+            publishState = {},
+            source = source,
+            session = session2,
+            coordinator = ReviewSyncRefreshCoordinator(session2, source),
+            onViewedError = {},
+            onSyncError = { error("unexpected sync error") }
+        )
+        assertFalse(olderResult.succeeded)
+        assertEquals(FileViewedState.VIEWED, live3.viewedStates["src/A.kt"])
+        assertEquals(0, fetchCalls)
     }
 }

@@ -32,20 +32,46 @@ internal fun claimThreadReplySubmission(
 }
 
 /**
+ * Single-owner gate for every Review Mode mutation (thread reply/resolve, Mark Viewed, pending
+ * draft add/edit/delete/discard, submit review). The first flow claims synchronously before
+ * launching; overlapping taps are rejected and a completing flow only releases its own claim.
+ */
+internal class ReviewMutationGate(
+    private val onBusyChange: (Boolean) -> Unit = {}
+) {
+    var inFlight: Int = 0
+        private set
+
+    val isBusy: Boolean get() = inFlight > 0
+
+    fun tryClaim(): Boolean {
+        if (inFlight > 0) return false
+        inFlight = 1
+        onBusyChange(true)
+        return true
+    }
+
+    fun release() {
+        if (inFlight == 0) return
+        inFlight = 0
+        onBusyChange(false)
+    }
+}
+
+/**
  * Production orchestration for the inline reply composer. [claim] runs synchronously in the click
  * handler; [execute] is launched in the screen scope and owns completion, error recovery, and
- * clearing `actionBusy` on every exit including exceptions and cancellation.
+ * releasing the shared mutation gate on every exit including exceptions and cancellation.
  */
 internal class ThreadReplySubmissionController(
     private val source: PullReviewActionsSource,
     private val session: ReviewSyncSession,
+    private val gate: ReviewMutationGate,
     private val canManageThreads: () -> Boolean,
-    private val isActionBusy: () -> Boolean,
     private val currentState: () -> PullReviewSyncState,
     private val pendingLocalReplies: () -> Map<String, List<PullReviewComment>>,
     private val getReplyUi: () -> ThreadReplyUiState,
     private val setReplyUi: (ThreadReplyUiState) -> Unit,
-    private val setActionBusy: (Boolean) -> Unit,
     private val errorMessage: (Throwable) -> String,
     private val syncErrorMessage: (Throwable) -> String,
     private val interruptedMessage: String,
@@ -55,14 +81,18 @@ internal class ThreadReplySubmissionController(
     private val onSyncError: (String) -> Unit
 ) {
     fun claim(thread: PullReviewThread): ThreadReplySubmissionClaim? {
-        if (isActionBusy() || !getReplyUi().canInteract) return null
+        if (!getReplyUi().canInteract) return null
+        if (!gate.tryClaim()) return null
         val claim = claimThreadReplySubmission(
             replyUi = getReplyUi(),
             thread = thread,
             canManageThreads = canManageThreads()
-        ) ?: return null
+        )
+        if (claim == null) {
+            gate.release()
+            return null
+        }
         setReplyUi(claim.replyUi)
-        setActionBusy(true)
         return claim
     }
 
@@ -95,70 +125,195 @@ internal class ThreadReplySubmissionController(
             if (ui.isSubmitting || ui.busyThreadId != null) {
                 setReplyUi(ui.failSubmission(interruptedMessage))
             }
-            setActionBusy(false)
+            gate.release()
+        }
+    }
+}
+
+/**
+ * Production orchestration for thread resolve/unresolve. [claim] claims the shared mutation gate
+ * synchronously; [execute] owns the follow-up refresh and releases the gate in `finally` on every
+ * exit, so a resolving thread can never clear another flow's busy state.
+ */
+internal class ThreadResolutionSubmissionController(
+    private val source: PullReviewActionsSource,
+    private val session: ReviewSyncSession,
+    private val gate: ReviewMutationGate,
+    private val canManageThreads: () -> Boolean,
+    private val currentState: () -> PullReviewSyncState,
+    private val pendingLocalReplies: () -> Map<String, List<PullReviewComment>>,
+    private val setResolvingThreadId: (String?) -> Unit,
+    private val onOutcome: (ThreadResolutionOutcome) -> Unit,
+    private val onError: (Throwable) -> Unit
+) {
+    fun claim(thread: PullReviewThread): Boolean {
+        if (!gate.tryClaim()) return false
+        if (reviewThreadActionPermissions(thread, canManageThreads()).resolutionAction == null) {
+            gate.release()
+            return false
+        }
+        setResolvingThreadId(thread.id)
+        return true
+    }
+
+    suspend fun execute(thread: PullReviewThread) {
+        try {
+            val outcome = executeThreadResolution(
+                threadId = thread.id,
+                currentState = currentState,
+                pendingLocalReplies = pendingLocalReplies(),
+                canManageThreads = canManageThreads(),
+                source = source,
+                session = session
+            )
+            if (outcome.started) onOutcome(outcome)
+        } catch (err: CancellationException) {
+            throw err
+        } catch (err: Throwable) {
+            onError(err)
+        } finally {
+            setResolvingThreadId(null)
+            gate.release()
         }
     }
 }
 
 /**
  * Production orchestration for review mutations that must complete a guarded follow-up sync
- * refresh before returning to idle. [launch] claims busy synchronously before the coroutine
- * starts, awaits the follow-up refresh while busy stays true, and releases busy in `finally` on
- * success, failure, supersession, or cancellation.
+ * refresh before returning to idle. [launch] claims the shared gate synchronously before the
+ * coroutine starts (rejecting overlapping actions with `null`), awaits the follow-up refresh
+ * while busy stays true, and releases the gate in `finally` on success, failure, supersession,
+ * thrown error, or cancellation.
  */
 internal class ReviewMutationRefreshController(
     private val coordinator: ReviewSyncRefreshCoordinator,
+    private val gate: ReviewMutationGate,
     private val currentState: () -> PullReviewSyncState,
     private val pendingLocalReplies: () -> Map<String, List<PullReviewComment>>,
     private val applyOutcome: (ReviewSyncRefreshOutcome) -> Unit,
-    private val setActionBusy: (Boolean) -> Unit
+    private val applyPendingLocalReplies: (Map<String, List<PullReviewComment>>) -> Unit = {}
 ) {
-    var inFlight: Int = 0
-        private set
-
-    val isBusy: Boolean get() = inFlight > 0
+    val isBusy: Boolean get() = gate.isBusy
 
     fun <T> launch(
         scope: CoroutineScope,
+        onClaim: () -> Unit = {},
         mutation: suspend () -> Result<T>,
         onSuccess: suspend (T) -> Unit,
         onFailure: (Throwable) -> Unit,
         onAfterRefresh: () -> Unit = {}
-    ): Job {
-        inFlight += 1
-        setActionBusy(true)
-        return scope.launch {
-            try {
-                val result = mutation()
-                val error = result.exceptionOrNull()
-                if (error != null) {
-                    onFailure(error)
-                } else {
-                    onSuccess(result.getOrThrow())
-                    val outcome = coordinator.run(
-                        currentState = currentState,
-                        pendingLocalReplies = pendingLocalReplies,
-                        forceRefresh = true
-                    )
-                    if (outcome.wasLatest) applyOutcome(outcome)
-                    onAfterRefresh()
+    ): Job? {
+        if (!gate.tryClaim()) return null
+        return try {
+            onClaim()
+            scope.launch {
+                try {
+                    val result = mutation()
+                    val error = result.exceptionOrNull()
+                    if (error != null) {
+                        onFailure(error)
+                    } else {
+                        onSuccess(result.getOrThrow())
+                        val outcome = coordinator.run(
+                            currentState = currentState,
+                            pendingLocalReplies = pendingLocalReplies,
+                            forceRefresh = true
+                        )
+                        if (outcome.wasLatest) {
+                            applyPendingLocalReplies(outcome.pendingLocalReplies)
+                            applyOutcome(outcome)
+                        }
+                        onAfterRefresh()
+                    }
+                } catch (err: CancellationException) {
+                    throw err
+                } catch (err: Throwable) {
+                    onFailure(err)
+                } finally {
+                    gate.release()
                 }
-            } catch (err: CancellationException) {
-                throw err
-            } catch (err: Throwable) {
-                onFailure(err)
-            } finally {
-                inFlight = (inFlight - 1).coerceAtLeast(0)
-                setActionBusy(inFlight > 0)
             }
+        } catch (err: Throwable) {
+            gate.release()
+            throw err
         }
     }
 }
 
-internal fun canStartFileViewedMutation(
-    actionBusy: Boolean,
-    viewedMutationsInFlight: Int
-): Boolean = !actionBusy && viewedMutationsInFlight <= 0
+internal enum class PendingCommentAction {
+    EDIT,
+    DELETE
+}
+
+internal sealed class PendingCommentActionCheck {
+    data class Allowed(val comment: PullReviewComment) : PendingCommentActionCheck()
+    data object NotFound : PendingCommentActionCheck()
+    data object Revoked : PendingCommentActionCheck()
+    data object Busy : PendingCommentActionCheck()
+}
+
+/**
+ * Validates a pending draft comment against live sync state before an edit/delete control or
+ * mutation callback can proceed. Fails closed when the pending review/comment is missing, no
+ * longer pending, or the review/comment permission is false.
+ */
+internal fun checkPendingCommentAction(
+    state: PullReviewSyncState,
+    commentId: String,
+    action: PendingCommentAction
+): PendingCommentActionCheck {
+    if (commentId.isBlank()) return PendingCommentActionCheck.NotFound
+    val review = state.pendingReview ?: return PendingCommentActionCheck.NotFound
+    val comment = review.comments.firstOrNull { it.id == commentId }
+        ?: return PendingCommentActionCheck.NotFound
+    if (!comment.isPending) return PendingCommentActionCheck.NotFound
+    val allowed = when (action) {
+        PendingCommentAction.EDIT -> review.viewerCanUpdate && comment.viewerCanUpdate
+        PendingCommentAction.DELETE -> review.viewerCanDelete && comment.viewerCanDelete
+    }
+    return if (allowed) {
+        PendingCommentActionCheck.Allowed(comment)
+    } else {
+        PendingCommentActionCheck.Revoked
+    }
+}
+
+/**
+ * Synchronous claim + live permission recheck for pending comment edit/delete actions. Rejects
+ * with no network call when another mutation is in flight or the comment is gone/revoked.
+ */
+internal fun <T> launchPendingCommentAction(
+    scope: CoroutineScope,
+    controller: ReviewMutationRefreshController,
+    state: () -> PullReviewSyncState,
+    commentId: String,
+    action: PendingCommentAction,
+    onRejected: (PendingCommentActionCheck) -> Unit = {},
+    onClaim: () -> Unit = {},
+    mutation: suspend (PullReviewComment) -> Result<T>,
+    onSuccess: suspend (T) -> Unit,
+    onFailure: (Throwable) -> Unit,
+    onAfterRefresh: () -> Unit = {}
+): Job? {
+    if (controller.isBusy) {
+        onRejected(PendingCommentActionCheck.Busy)
+        return null
+    }
+    val check = checkPendingCommentAction(state(), commentId, action)
+    if (check !is PendingCommentActionCheck.Allowed) {
+        onRejected(check)
+        return null
+    }
+    val comment = check.comment
+    return controller.launch(
+        scope = scope,
+        onClaim = onClaim,
+        mutation = { mutation(comment) },
+        onSuccess = onSuccess,
+        onFailure = onFailure,
+        onAfterRefresh = onAfterRefresh
+    )
+}
 
 internal data class FileViewedMutationChange(
     val path: String,
@@ -236,7 +391,8 @@ internal suspend fun executeFileViewedMutation(
     session: ReviewSyncSession,
     coordinator: ReviewSyncRefreshCoordinator,
     onViewedError: (Throwable) -> Unit,
-    onSyncError: (Throwable) -> Unit
+    onSyncError: (Throwable) -> Unit,
+    applyPendingLocalReplies: (Map<String, List<PullReviewComment>>) -> Unit = {}
 ): FileViewedMutationResult {
     val mutation = source.setFileViewed(pullRequestId, change.path, change.nextViewed)
     val mutationError = mutation.exceptionOrNull()
@@ -265,6 +421,7 @@ internal suspend fun executeFileViewedMutation(
         if (!recovery.wasLatest) {
             return FileViewedMutationResult(succeeded = false, error = mutationError)
         }
+        applyPendingLocalReplies(recovery.pendingLocalReplies)
         applyState(recovery.state)
         val refreshError = recovery.error
         if (refreshError != null) {
@@ -286,6 +443,7 @@ internal suspend fun executeFileViewedMutation(
         forceRefresh = true
     )
     val refreshError = refresh.error
+    if (refresh.wasLatest) applyPendingLocalReplies(refresh.pendingLocalReplies)
     if (!session.isLatestFileViewedMutation(change.path, change.generation)) {
         if (refreshError != null) onSyncError(refreshError)
         return FileViewedMutationResult(
@@ -344,10 +502,8 @@ internal fun applyParentSyncState(
 internal fun reviewModeCanDismiss(
     actionBusy: Boolean,
     resolvingThreadId: String?,
-    replyUi: ThreadReplyUiState,
-    pendingViewedMutations: Int = 0
+    replyUi: ThreadReplyUiState
 ): Boolean = !actionBusy &&
     resolvingThreadId == null &&
     !replyUi.isSubmitting &&
-    replyUi.busyThreadId == null &&
-    pendingViewedMutations <= 0
+    replyUi.busyThreadId == null

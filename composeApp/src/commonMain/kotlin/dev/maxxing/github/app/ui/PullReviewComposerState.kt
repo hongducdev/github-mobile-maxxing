@@ -167,6 +167,8 @@ internal data class ReviewThreadActions(
     val busyThreadId: String? = null,
     val resolvingThreadId: String? = null,
     val globalBusy: Boolean = false,
+    val pendingReviewCanUpdate: Boolean = false,
+    val pendingReviewCanDelete: Boolean = false,
     val replyState: ReviewThreadReplyState = ReviewThreadReplyState(),
     val onReplyClick: (PullReviewThread) -> Unit = {},
     val onReplyBodyChange: (String) -> Unit = {},

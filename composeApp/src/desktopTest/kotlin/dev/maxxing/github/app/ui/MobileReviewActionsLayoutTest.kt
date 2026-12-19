@@ -317,7 +317,11 @@ class MobileReviewActionsLayoutTest {
                             canUnresolve = true
                         )
                     ),
-                    threadActions = actions,
+                    threadActions = ReviewThreadActions(
+                        enabled = true,
+                        pendingReviewCanUpdate = true,
+                        pendingReviewCanDelete = true
+                    ),
                     onEditPending = {},
                     onDeletePending = {}
                 )
@@ -529,6 +533,94 @@ class MobileReviewActionsLayoutTest {
         assertFalse(revoked.texts.any { it == "Reply to thread" })
         assertFalse(revoked.texts.any { it == "Post" })
         assertFalse(revoked.texts.any { it == "Reply" })
+    }
+
+    @Test
+    fun pendingCommentActionsHideWhenPermissionDeniedAndDisableWhileBusy() {
+        val hidden = renderScene(height = 160) {
+            ReviewPendingCommentActions(
+                canEdit = false,
+                canDelete = false,
+                enabled = true,
+                onEdit = {},
+                onDelete = {}
+            )
+        }
+        assertFalse(hidden.descriptions.any { it == "Edit pending comment" })
+        assertFalse(hidden.descriptions.any { it == "Delete pending comment" })
+
+        val deleteOnly = renderScene(height = 160) {
+            ReviewPendingCommentActions(
+                canEdit = false,
+                canDelete = true,
+                enabled = true,
+                onEdit = {},
+                onDelete = {}
+            )
+        }
+        assertFalse(deleteOnly.descriptions.any { it == "Edit pending comment" })
+        assertTrue(deleteOnly.descriptions.any { it == "Delete pending comment" })
+
+        val busy = renderScene(height = 160) {
+            ReviewPendingCommentActions(
+                canEdit = true,
+                canDelete = true,
+                enabled = false,
+                onEdit = {},
+                onDelete = {}
+            )
+        }
+        assertTrue(busy.disabledDescriptions.any { it == "Edit pending comment" })
+        assertTrue(busy.disabledDescriptions.any { it == "Delete pending comment" })
+
+        val ready = renderScene(height = 160) {
+            ReviewPendingCommentActions(
+                canEdit = true,
+                canDelete = true,
+                enabled = true,
+                onEdit = {},
+                onDelete = {}
+            )
+        }
+        assertTrue(ready.descriptions.any { it == "Edit pending comment" })
+        assertTrue(ready.descriptions.any { it == "Delete pending comment" })
+        assertFalse(ready.disabledDescriptions.any { it == "Edit pending comment" })
+        assertFalse(ready.disabledDescriptions.any { it == "Delete pending comment" })
+
+        val pending = comment("c-pending", "Draft comment", isPending = true)
+        val revoked = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(pending),
+                    threads = listOf(thread("PRRT_pending", listOf(pending))),
+                    threadActions = ReviewThreadActions(enabled = true),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(revoked.texts.any { it == "Draft comment" })
+        assertFalse(revoked.descriptions.any { it == "Edit pending comment" })
+        assertFalse(revoked.descriptions.any { it == "Delete pending comment" })
+
+        val busyInline = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(pending),
+                    threads = listOf(thread("PRRT_pending", listOf(pending))),
+                    threadActions = ReviewThreadActions(
+                        enabled = true,
+                        globalBusy = true,
+                        pendingReviewCanUpdate = true,
+                        pendingReviewCanDelete = true
+                    ),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(busyInline.disabledDescriptions.any { it == "Edit pending comment" })
+        assertTrue(busyInline.disabledDescriptions.any { it == "Delete pending comment" })
     }
 
     @Test

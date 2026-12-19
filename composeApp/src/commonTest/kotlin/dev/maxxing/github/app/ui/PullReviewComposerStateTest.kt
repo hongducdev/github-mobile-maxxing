@@ -142,7 +142,10 @@ class PullReviewComposerStateTest {
         assertEquals(submitting, submitting.open(draft.copy(commentBody = "Replacement draft")))
 
         val failed = submitting.failSubmit("Network error")
-        assertEquals("Changed body", failed.updateDraft { it.copy(commentBody = "Changed body") }.draft?.commentBody)
+        assertEquals("Submitted body", failed.draft?.commentBody)
+        val edited = failed.updateDraft { it.copy(commentBody = "Changed body") }
+        assertEquals("Changed body", edited.draft?.commentBody)
+        assertNull(edited.errorMessage)
     }
 
     @Test

@@ -180,18 +180,33 @@ internal class LruMemoryCache<K, V>(
 
     suspend fun invalidate(key: K) {
         mutex.withLock {
-            if (key !in keyEpochs && keyEpochs.size >= maxEntries) {
-                // Bound map growth while keeping stale in-flight puts rejected via clearEpoch.
-                clearEpoch += 1L
-                keyEpochs.clear()
-            }
-            keyEpochs[key] = (keyEpochs[key] ?: 0L) + 1L
+            bumpKeyEpochLocked(key)
             if (key in snapshot) {
                 val next = LinkedHashMap(snapshot)
                 next.remove(key)
                 snapshot = next
             }
         }
+    }
+
+    private fun bumpKeyEpochLocked(key: K) {
+        if (key !in keyEpochs && keyEpochs.size >= maxEntries) {
+            // Bound map growth while keeping stale in-flight puts rejected via clearEpoch.
+            clearEpoch += 1L
+            keyEpochs.clear()
+        }
+        keyEpochs[key] = (keyEpochs[key] ?: 0L) + 1L
+    }
+
+    /**
+     * Atomically invalidates [key] (bumping its version so older in-flight fetches cannot write)
+     * and updates the cached value when present. Prevents a peek/invalidate/put race.
+     */
+    suspend fun invalidateAndUpdate(key: K, transform: (V) -> V): Boolean = mutex.withLock {
+        bumpKeyEpochLocked(key)
+        val existing = snapshot[key] ?: return@withLock false
+        putLocked(key, transform(existing.value), isStale = false)
+        true
     }
 
     suspend fun invalidateWhere(predicate: (K) -> Boolean) {
@@ -1062,15 +1077,13 @@ class GitHubRepository(
             graphQlService.unmarkFileAsViewed(pullRequestId, path)
         }
         val key = issuePullKey(owner, repo, number)
-        val cached = pullReviewSyncCache.peek(key)
-        // Bump the cache version before storing the optimistic viewed state so an older in-flight
-        // sync fetch cannot overwrite it with a pre-mutation snapshot.
-        pullReviewSyncCache.invalidate(key)
-        if (cached != null) {
+        // Atomically bump the cache version and store the optimistic viewed state so an older
+        // in-flight sync fetch cannot overwrite it with a pre-mutation snapshot.
+        pullReviewSyncCache.invalidateAndUpdate(key) { cached ->
             val updatedStates = cached.viewedStates.toMutableMap().apply {
                 put(path, if (viewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED)
             }
-            pullReviewSyncCache.put(key, cached.copy(viewedStates = updatedStates))
+            cached.copy(viewedStates = updatedStates)
         }
     }
 

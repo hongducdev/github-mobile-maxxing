@@ -277,6 +277,8 @@ data class PullReviewThreadResolution(
 data class PendingPullReview(
     val id: String,
     val body: String = "",
+    val viewerCanUpdate: Boolean = false,
+    val viewerCanDelete: Boolean = false,
     val comments: List<PullReviewComment> = emptyList()
 )
 

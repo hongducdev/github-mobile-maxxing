@@ -47,6 +47,25 @@ class LruMemoryCacheEpochTest {
     }
 
     @Test
+    fun invalidateAndUpdateIsAtomicAndRejectsOlderInFlightPut() = runTest {
+        val cache = LruMemoryCache<String, String>(ttl = 5.minutes, maxEntries = 4)
+        cache.put("a", "v1")
+        val inFlight = cache.version("a")
+
+        assertTrue(cache.invalidateAndUpdate("a") { "$it-updated" })
+        assertEquals("v1-updated", cache.peek("a"))
+        assertFalse(cache.putIfVersion("a", "stale", inFlight))
+
+        // Missing key still advances its epoch so an in-flight put cannot resurrect it.
+        val missingVersion = cache.version("missing")
+        assertFalse(cache.invalidateAndUpdate("missing") { it })
+        assertNull(cache.peek("missing"))
+        assertFalse(cache.putIfVersion("missing", "stale", missingVersion))
+        assertTrue(cache.putIfVersion("missing", "fresh", cache.version("missing")))
+        assertEquals("fresh", cache.peek("missing"))
+    }
+
+    @Test
     fun keyEpochMapCapResetsEpochAndStillRejectsStaleInFlightPut() = runTest {
         val cache = LruMemoryCache<String, String>(ttl = 5.minutes, maxEntries = 2)
         val inFlightVersion = cache.version("target")

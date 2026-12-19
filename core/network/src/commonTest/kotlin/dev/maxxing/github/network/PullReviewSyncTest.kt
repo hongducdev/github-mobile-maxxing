@@ -103,6 +103,8 @@ class PullReviewSyncTest {
                             [{
                               "id": "$pendingReviewId",
                               "body": "",
+                              "viewerCanUpdate": true,
+                              "viewerCanDelete": true,
                               "comments": { "nodes": $commentsJson }
                             }]
                             """.trimIndent()
@@ -198,7 +200,7 @@ class PullReviewSyncTest {
 
                     query.contains("addPullRequestReview(") -> {
                         pendingReviewId = "PRR_created"
-                        respond("""{ "data": { "addPullRequestReview": { "pullRequestReview": { "id": "PRR_created", "body": "", "state": "PENDING" } } } }""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+                        respond("""{ "data": { "addPullRequestReview": { "pullRequestReview": { "id": "PRR_created", "body": "", "state": "PENDING", "viewerCanUpdate": true, "viewerCanDelete": true } } } }""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
                     }
 
                     query.contains("addPullRequestReviewThread") -> {
@@ -221,6 +223,8 @@ class PullReviewSyncTest {
                                         "subjectType": "${addedThreadSubjectType}",
                                         "body": "${vars["body"]?.jsonPrimitive?.content}",
                                         "createdAt": "2026-11-20T01:05:00Z",
+                                        "viewerCanUpdate": true,
+                                        "viewerCanDelete": true,
                                         "author": { "login": "reviewer", "avatarUrl": "", "url": "" }
                                       }]
                                     }
@@ -279,6 +283,10 @@ class PullReviewSyncTest {
         assertEquals(FileViewedState.DISMISSED, syncState.viewedStates["package-lock.json"])
         assertNotNull(syncState.pendingReview)
         assertEquals("PRR_existing", syncState.pendingReview?.id)
+        assertTrue(syncState.pendingReview?.viewerCanUpdate == true)
+        assertTrue(syncState.pendingReview?.viewerCanDelete == true)
+        assertTrue(syncState.pendingReview?.comments?.firstOrNull()?.viewerCanUpdate == true)
+        assertTrue(syncState.pendingReview?.comments?.firstOrNull()?.viewerCanDelete == true)
         assertEquals("RIGHT", syncState.pendingReview?.comments?.firstOrNull()?.diffSide)
         val pendingThread = syncState.threads.single()
         assertFalse(pendingThread.viewerCanReply)
@@ -342,8 +350,81 @@ class PullReviewSyncTest {
         ).getOrThrow()
         assertEquals("FILE", addedThreadSubjectType)
         assertNull(createdFileComment.line)
+        assertTrue(createdFileComment.viewerCanUpdate)
+        assertTrue(createdFileComment.viewerCanDelete)
 
         assertTrue(repo.discardPendingPullReview("octocat", "app", 74, "PRR_created").isSuccess)
         assertEquals("PRR_created", discardedReviewId)
+    }
+
+    @Test
+    fun pendingReviewAndCommentPermissionsFailClosedWhenMissingOrPartial() = runTest {
+        val engine = MockEngine { request ->
+            val reqObj = json.parseToJsonElement((request.body as TextContent).text).jsonObject
+            val query = reqObj["query"]?.jsonPrimitive?.content.orEmpty()
+            assertTrue(query.contains("viewerCanUpdate"))
+            respond(
+                content = """
+                {
+                  "data": {
+                    "repository": {
+                      "pullRequest": {
+                        "files": {
+                          "pageInfo": { "hasNextPage": false, "endCursor": null },
+                          "nodes": []
+                        },
+                        "reviews": {
+                          "nodes": [{
+                            "id": "PRR_partial",
+                            "body": "",
+                            "viewerCanUpdate": true,
+                            "viewerCanDelete": null,
+                            "comments": {
+                              "nodes": [
+                                {
+                                  "id": "PRC_missing",
+                                  "path": "src/A.kt",
+                                  "body": "missing perms",
+                                  "createdAt": "2026-12-20T00:00:00Z",
+                                  "author": { "login": "reviewer", "avatarUrl": "", "url": "" }
+                                },
+                                {
+                                  "id": "PRC_mixed",
+                                  "path": "src/A.kt",
+                                  "body": "mixed perms",
+                                  "createdAt": "2026-12-20T00:00:00Z",
+                                  "viewerCanUpdate": null,
+                                  "viewerCanDelete": true,
+                                  "author": { "login": "reviewer", "avatarUrl": "", "url": "" }
+                                }
+                              ]
+                            }
+                          }]
+                        },
+                        "reviewThreads": { "nodes": [] }
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+        val client = createClient(engine)
+        val sessionManager = SessionManager(PullReviewSyncTestTokenStore(), DeviceFlowClient(client))
+        sessionManager.initialize()
+        val repo = GitHubRepository(sessionManager = sessionManager, httpClient = client)
+
+        val state = repo.getPullReviewSyncState("octocat", "app", 74, forceRefresh = true).getOrThrow()
+        val review = assertNotNull(state.pendingReview)
+        assertTrue(review.viewerCanUpdate)
+        assertFalse(review.viewerCanDelete, "Missing/null review delete permission must fail closed")
+        val missing = review.comments.first { it.id == "PRC_missing" }
+        assertFalse(missing.viewerCanUpdate)
+        assertFalse(missing.viewerCanDelete)
+        val mixed = review.comments.first { it.id == "PRC_mixed" }
+        assertFalse(mixed.viewerCanUpdate, "Null update permission must fail closed even when delete is true")
+        assertTrue(mixed.viewerCanDelete)
     }
 }

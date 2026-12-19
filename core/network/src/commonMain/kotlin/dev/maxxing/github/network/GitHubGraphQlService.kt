@@ -634,6 +634,8 @@ class GitHubGraphQlService(
                     nodes {
                       id
                       body
+                      viewerCanUpdate
+                      viewerCanDelete
                       comments(first: 100) {
                         nodes {
                           id
@@ -814,13 +816,15 @@ class GitHubGraphQlService(
                     author = parseUser(cObj.obj("author")),
                     createdAt = cObj.str("createdAt") ?: "",
                     isPending = true,
-                    viewerCanUpdate = cObj.bool("viewerCanUpdate") ?: true,
-                    viewerCanDelete = cObj.bool("viewerCanDelete") ?: true
+                    viewerCanUpdate = cObj.bool("viewerCanUpdate") ?: false,
+                    viewerCanDelete = cObj.bool("viewerCanDelete") ?: false
                 )
             }
             PendingPullReview(
                 id = revId,
                 body = revObj.str("body") ?: "",
+                viewerCanUpdate = revObj.bool("viewerCanUpdate") ?: false,
+                viewerCanDelete = revObj.bool("viewerCanDelete") ?: false,
                 comments = revComments
             )
         }
@@ -1003,6 +1007,8 @@ class GitHubGraphQlService(
                   id
                   body
                   state
+                  viewerCanUpdate
+                  viewerCanDelete
                 }
               }
             }
@@ -1019,7 +1025,9 @@ class GitHubGraphQlService(
             ?: throw GitHubApiException(422, "Failed to create pending review", isSyntheticStatus = true)
         return PendingPullReview(
             id = reviewObj.str("id") ?: throw GitHubApiException(422, "Missing pending review id", isSyntheticStatus = true),
-            body = reviewObj.str("body") ?: ""
+            body = reviewObj.str("body") ?: "",
+            viewerCanUpdate = reviewObj.bool("viewerCanUpdate") ?: false,
+            viewerCanDelete = reviewObj.bool("viewerCanDelete") ?: false
         )
     }
 
@@ -1068,6 +1076,8 @@ class GitHubGraphQlService(
                           subjectType
                           body
                           createdAt
+                          viewerCanUpdate
+                          viewerCanDelete
                           author { login avatarUrl url }
                         }
                       }
@@ -1105,6 +1115,8 @@ class GitHubGraphQlService(
                           subjectType
                           body
                           createdAt
+                          viewerCanUpdate
+                          viewerCanDelete
                           author { login avatarUrl url }
                         }
                       }
@@ -1138,6 +1150,8 @@ class GitHubGraphQlService(
                           subjectType
                           body
                           createdAt
+                          viewerCanUpdate
+                          viewerCanDelete
                           author { login avatarUrl url }
                         }
                       }
@@ -1184,8 +1198,8 @@ class GitHubGraphQlService(
             author = parseUser(commentObj.obj("author")),
             createdAt = commentObj.str("createdAt") ?: "",
             isPending = true,
-            viewerCanUpdate = true,
-            viewerCanDelete = true
+            viewerCanUpdate = commentObj.bool("viewerCanUpdate") ?: false,
+            viewerCanDelete = commentObj.bool("viewerCanDelete") ?: false
         )
     }
 
