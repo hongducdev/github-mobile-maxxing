@@ -322,7 +322,7 @@ class PullReviewHelpersTest {
         assertEquals(10, appended.line)
         assertEquals("RIGHT", appended.diffSide)
         assertEquals("LINE", appended.subjectType)
-        assertFalse(appended.isPending)
+        assertTrue(appended.isPending, "A reply attached to the viewer's pending review must stay pending")
         assertEquals("Reply body", appended.body)
         assertEquals("2026-12-19T00:01:00Z", appended.createdAt)
         assertEquals("reviewer", appended.author.login)
@@ -339,5 +339,69 @@ class PullReviewHelpersTest {
         assertEquals(updated, mergeReviewSyncRefresh(updated, isLatest = false, refreshed = state))
         val refreshed = state.copy(threads = state.threads.map { if (it.id == "PRRT_1") it.copy(isResolved = true) else it })
         assertEquals(refreshed, mergeReviewSyncRefresh(updated, isLatest = true, refreshed = refreshed))
+    }
+
+    @Test
+    fun normalizeThreadReplyCommentPreservesPendingFlagForBothStates() {
+        val thread = reviewThread("PRRT_1", listOf(reviewComment("c1")))
+        val pendingReply = reviewComment("c2", body = "Draft reply", isPending = true)
+        val publishedReply = reviewComment("c3", body = "Published reply", isPending = false)
+
+        assertTrue(normalizeThreadReplyComment(thread, pendingReply).isPending)
+        assertFalse(normalizeThreadReplyComment(thread, publishedReply).isPending)
+    }
+
+    @Test
+    fun mergeRefreshReattachesLocallyAppendedReplyMissingFromTruncatedSnapshot() {
+        val thread = reviewThread(
+            "PRRT_1",
+            (1..20).map { reviewComment("old-$it", body = "comment $it") },
+            canReply = true
+        )
+        val newReply = reviewComment("new-21", body = "Just posted", isPending = true)
+        val optimistic = PullReviewSyncState(threads = listOf(thread.copy(comments = thread.comments + newReply)))
+        val localReplies = mapOf("PRRT_1" to listOf(newReply))
+
+        // Snapshot still only contains the previous 20 comments (reply missing).
+        val merged = mergeReviewSyncRefreshWithLocalReplies(
+            refreshed = PullReviewSyncState(threads = listOf(thread)),
+            pendingLocalReplies = localReplies
+        )
+        val mergedThread = merged.state.threads.single()
+        assertEquals(21, mergedThread.comments.size)
+        assertEquals("new-21", mergedThread.comments.last().id)
+        assertTrue(mergedThread.comments.last().isPending)
+        assertEquals(listOf("new-21"), merged.pendingLocalReplies["PRRT_1"]?.map { it.id })
+
+        // A later snapshot that includes the reply clears the local retention entry.
+        val confirmed = mergeReviewSyncRefreshWithLocalReplies(
+            refreshed = optimistic,
+            pendingLocalReplies = merged.pendingLocalReplies
+        )
+        assertEquals(optimistic, confirmed.state)
+        assertTrue(confirmed.pendingLocalReplies.isEmpty())
+    }
+
+    @Test
+    fun actionableThreadsByLineFiltersPendingOnlyThreadsAndGroupsFileThreads() {
+        val pendingOnly = reviewThread(
+            "t-pending",
+            listOf(reviewComment("c-pending", isPending = true)),
+            canReply = true,
+            canResolve = true
+        )
+        val lineTen = reviewThread("t-line-10", listOf(reviewComment("c10")))
+        val fileThread = reviewThread(
+            "t-file",
+            listOf(reviewComment("c-file")),
+            subjectType = "FILE"
+        )
+        val otherFileThread = reviewThread("t-other", listOf(reviewComment("c-other"))).copy(path = "src/B.kt")
+        val state = PullReviewSyncState(threads = listOf(pendingOnly, lineTen, fileThread, otherFileThread))
+
+        val grouped = actionableThreadsByLine(state, "src/A.kt")
+        assertEquals(setOf(10, null), grouped.keys)
+        assertEquals(listOf("t-line-10"), grouped[10]?.map { it.id })
+        assertEquals(listOf("t-file"), grouped[null]?.map { it.id })
     }
 }

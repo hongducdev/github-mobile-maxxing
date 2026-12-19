@@ -43,7 +43,9 @@ class MaxxingFullScreenEditorTest {
     fun editorHeaderUsesCompactPreviewOnlyOnNarrowPhones() {
         assertTrue(editorHeaderUsesCompactPreview(360.dp))
         assertTrue(editorHeaderUsesCompactPreview(399.dp))
-        assertFalse(editorHeaderUsesCompactPreview(400.dp))
+        assertTrue(editorHeaderUsesCompactPreview(411.dp))
+        assertTrue(editorHeaderUsesCompactPreview(430.dp))
+        assertFalse(editorHeaderUsesCompactPreview(440.dp))
         assertFalse(editorHeaderUsesCompactPreview(480.dp))
     }
 }

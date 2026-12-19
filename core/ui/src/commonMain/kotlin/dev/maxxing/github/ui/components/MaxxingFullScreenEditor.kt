@@ -56,7 +56,7 @@ data class EditorTextMetrics(
     val characters: Int
 )
 
-private val CompactEditorHeaderMaxWidth = 400.dp
+private val CompactEditorHeaderMaxWidth = 440.dp
 
 /**
  * On narrow phones the full-screen editor header shows Preview/Write as an icon-only action so

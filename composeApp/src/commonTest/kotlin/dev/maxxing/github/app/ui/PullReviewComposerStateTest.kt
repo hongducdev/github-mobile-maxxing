@@ -207,24 +207,49 @@ class PullReviewComposerStateTest {
     }
 
     @Test
-    fun reviewModeBackCancelsOpenReplyComposerAndIgnoresSubmitting() {
+    fun reviewModeBackCancelsVisibleReplyAndIgnoresHiddenSubmittingOrOverlay() {
         assertEquals(
-            ReviewModeBackAction.DISMISS,
-            reviewModeBackAction(hasBlockingOverlay = false, replyState = ReviewThreadReplyState())
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.DISMISS),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = ReviewThreadReplyState(),
+                replyComposerVisible = false
+            )
         )
         assertEquals(
-            ReviewModeBackAction.NONE,
-            reviewModeBackAction(hasBlockingOverlay = true, replyState = ReviewThreadReplyState())
+            ReviewModeBackDecision(enabled = false, action = ReviewModeBackAction.NONE),
+            reviewModeBackDecision(
+                hasBlockingOverlay = true,
+                replyState = ReviewThreadReplyState(),
+                replyComposerVisible = false
+            )
         )
         val open = ReviewThreadReplyState().open("PRRT_1").updateBody("Draft reply")
         assertEquals(
-            ReviewModeBackAction.CANCEL_REPLY,
-            reviewModeBackAction(hasBlockingOverlay = false, replyState = open)
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.CANCEL_REPLY),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = open,
+                replyComposerVisible = true
+            )
+        )
+        // Hidden composer on another file must not swallow system back.
+        assertEquals(
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.DISMISS),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = open,
+                replyComposerVisible = false
+            )
         )
         val submitting = open.beginSubmit()
         assertEquals(
-            ReviewModeBackAction.NONE,
-            reviewModeBackAction(hasBlockingOverlay = false, replyState = submitting)
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.NONE),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = submitting,
+                replyComposerVisible = true
+            )
         )
         assertEquals(open.body, submitting.body)
         assertTrue(submitting.cancel().isSubmitting)

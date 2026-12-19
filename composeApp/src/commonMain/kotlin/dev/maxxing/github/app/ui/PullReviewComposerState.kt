@@ -123,19 +123,38 @@ internal enum class ReviewModeBackAction {
     DISMISS
 }
 
+internal data class ReviewModeBackDecision(
+    val enabled: Boolean,
+    val action: ReviewModeBackAction
+)
+
 /**
- * Decides what system back should do in Review Mode. An open inline reply composer takes
- * precedence over closing the whole screen; while submitting it consumes back without
- * cancelling the in-flight reply.
+ * Single source of truth for Review Mode predictive-back wiring. A blocking overlay disables the
+ * Review Mode container so the overlay handles back itself. A visible reply composer cancels only
+ * itself; a hidden composer (another file or revoked permission) must not swallow back. While a
+ * reply is submitting, back is consumed without cancelling the in-flight request.
  */
-internal fun reviewModeBackAction(
+internal fun reviewModeBackDecision(
     hasBlockingOverlay: Boolean,
-    replyState: ReviewThreadReplyState
-): ReviewModeBackAction = when {
-    hasBlockingOverlay -> ReviewModeBackAction.NONE
-    replyState.threadId != null && replyState.isSubmitting -> ReviewModeBackAction.NONE
-    replyState.threadId != null -> ReviewModeBackAction.CANCEL_REPLY
-    else -> ReviewModeBackAction.DISMISS
+    replyState: ReviewThreadReplyState,
+    replyComposerVisible: Boolean
+): ReviewModeBackDecision = when {
+    hasBlockingOverlay -> ReviewModeBackDecision(
+        enabled = false,
+        action = ReviewModeBackAction.NONE
+    )
+    replyState.threadId != null && replyState.isSubmitting -> ReviewModeBackDecision(
+        enabled = true,
+        action = ReviewModeBackAction.NONE
+    )
+    replyState.threadId != null && replyComposerVisible -> ReviewModeBackDecision(
+        enabled = true,
+        action = ReviewModeBackAction.CANCEL_REPLY
+    )
+    else -> ReviewModeBackDecision(
+        enabled = true,
+        action = ReviewModeBackAction.DISMISS
+    )
 }
 
 internal data class ReviewThreadActions(

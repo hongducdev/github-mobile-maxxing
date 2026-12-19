@@ -348,6 +348,8 @@ private fun IssuePullDetailPaneContent(
     var reviewSyncState by remember(targetKey) {
         mutableStateOf(container.repository.peekPullReviewSyncState(target.owner, target.repo, target.number))
     }
+    // Shared request generation for parent detail refreshes and Review Mode refreshes.
+    val reviewSyncSession = remember(targetKey) { ReviewSyncSession() }
     var showReviewMode by remember(targetKey) { mutableStateOf(false) }
     var reviewModeInitialFilename by remember(targetKey) { mutableStateOf<String?>(null) }
     var pendingMergeConfirmMethod by remember(targetKey) { mutableStateOf<MergeMethod?>(null) }
@@ -515,7 +517,7 @@ private fun IssuePullDetailPaneContent(
         }
     }
 
-    fun loadDetail(forceRefresh: Boolean = false) {
+    fun loadDetail(forceRefresh: Boolean = false, refreshReviewSync: Boolean = true) {
         scope.launch {
             val cached = container.repository.peekIssueOrPullDetail(target.owner, target.repo, target.number)
             if (cached != null) {
@@ -538,7 +540,12 @@ private fun IssuePullDetailPaneContent(
                         container.repository.getPullFiles(target.owner, target.repo, target.number, forceRefresh = forceRefresh)
                     }
                 } else null
-                val parallelReviewSyncJob = if (expectPull && (reviewSyncState == null || forceRefresh)) {
+                val shouldRefreshReviewSync = expectPull && refreshReviewSync &&
+                    (reviewSyncState == null || forceRefresh)
+                val parallelReviewSyncToken = if (shouldRefreshReviewSync) {
+                    reviewSyncSession.beginRefresh()
+                } else null
+                val parallelReviewSyncJob = if (parallelReviewSyncToken != null) {
                     async {
                         container.repository.getPullReviewSyncState(target.owner, target.repo, target.number, forceRefresh = forceRefresh)
                     }
@@ -558,11 +565,25 @@ private fun IssuePullDetailPaneContent(
                                     .onSuccess { files = it }
                                 filesLoading = false
                             }
-                            if (parallelReviewSyncJob != null) {
-                                parallelReviewSyncJob.await().onSuccess { reviewSyncState = it }
-                            } else if (reviewSyncState == null || forceRefresh) {
-                                container.repository.getPullReviewSyncState(target.owner, target.repo, target.number, forceRefresh = forceRefresh)
-                                    .onSuccess { reviewSyncState = it }
+                            if (parallelReviewSyncJob != null && parallelReviewSyncToken != null) {
+                                val syncResult = parallelReviewSyncJob.await()
+                                reviewSyncState = applyGuardedReviewSyncRefresh(
+                                    session = reviewSyncSession,
+                                    token = parallelReviewSyncToken,
+                                    currentState = reviewSyncState,
+                                    refreshed = syncResult
+                                )
+                            } else if (refreshReviewSync && (reviewSyncState == null || forceRefresh)) {
+                                val token = reviewSyncSession.beginRefresh()
+                                val syncResult = container.repository.getPullReviewSyncState(
+                                    target.owner, target.repo, target.number, forceRefresh = forceRefresh
+                                )
+                                reviewSyncState = applyGuardedReviewSyncRefresh(
+                                    session = reviewSyncSession,
+                                    token = token,
+                                    currentState = reviewSyncState,
+                                    refreshed = syncResult
+                                )
                             }
                         } else {
                             parallelFilesJob?.cancel()
@@ -1547,7 +1568,10 @@ private fun IssuePullDetailPaneContent(
             allowedMergeMethods = allowedMergeMethods,
             onSelectMergeMethod = { selectedMergeMethod = it },
             onSyncStateUpdated = { reviewSyncState = it },
-            onReloadDetail = { loadDetail(forceRefresh = true) },
+            onReloadDetail = { refreshReviewSync ->
+                loadDetail(forceRefresh = true, refreshReviewSync = refreshReviewSync)
+            },
+            reviewSyncSession = reviewSyncSession,
             onMergeClick = { method -> pendingMergeConfirmMethod = method },
             onMessage = onMessage,
             onDismiss = { showReviewMode = false },

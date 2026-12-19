@@ -33,6 +33,7 @@ class MobileReviewActionsLayoutTest {
     private data class RenderedSemantics(
         val texts: List<String>,
         val descriptions: List<String>,
+        val disabledTexts: List<String>,
         val textBounds: Map<String, Rect>,
         val descriptionBounds: Map<String, Rect>
     )
@@ -56,13 +57,16 @@ class MobileReviewActionsLayoutTest {
             scene.render()
             val texts = mutableListOf<String>()
             val descriptions = mutableListOf<String>()
+            val disabledTexts = mutableListOf<String>()
             val bounds = linkedMapOf<String, Rect>()
             val descriptionBounds = linkedMapOf<String, Rect>()
             fun walk(node: SemanticsNode) {
+                val disabled = node.config.getOrNull(SemanticsProperties.Disabled) != null
                 node.config.getOrNull(SemanticsProperties.Text)?.let { list ->
                     val joined = list.joinToString("") { it.text }
                     texts += joined
                     bounds.putIfAbsent(joined, node.boundsInRoot)
+                    if (disabled) disabledTexts += joined
                 }
                 node.config.getOrNull(SemanticsProperties.ContentDescription)?.let { list ->
                     descriptions += list
@@ -71,7 +75,7 @@ class MobileReviewActionsLayoutTest {
                 node.children.forEach { walk(it) }
             }
             scene.semanticsOwners.forEach { walk(it.rootSemanticsNode) }
-            return RenderedSemantics(texts, descriptions, bounds, descriptionBounds)
+            return RenderedSemantics(texts, descriptions, disabledTexts, bounds, descriptionBounds)
         } finally {
             scene.close()
         }
@@ -315,6 +319,107 @@ class MobileReviewActionsLayoutTest {
     }
 
     @Test
+    fun inlineReplyComposerRendersOnlyForMatchingThreadAndShowsErrorAndSubmittingState() {
+        val firstComment = comment("c1", "First thread comment")
+        val secondComment = comment("c2", "Second thread comment")
+        val firstThread = thread("PRRT_1", listOf(firstComment), canReply = true)
+        val secondThread = thread("PRRT_2", listOf(secondComment), canReply = true)
+
+        val openReply = ReviewThreadReplyState().open("PRRT_1").updateBody("Draft reply")
+        val matching = renderScene(height = 1100) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(firstComment, secondComment),
+                    threads = listOf(firstThread, secondThread),
+                    threadActions = ReviewThreadActions(enabled = true, replyState = openReply),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertEquals(1, matching.texts.count { it == "Reply to thread" })
+        assertEquals(1, matching.texts.count { it == "Post" })
+        assertEquals(1, matching.texts.count { it == "Cancel" })
+        assertEquals(
+            1,
+            matching.texts.count { it == "Reply" },
+            "The active thread hides its redundant Reply action while the sibling keeps it"
+        )
+        assertFalse(matching.disabledTexts.any { it == "Cancel" })
+        assertFalse(matching.disabledTexts.any { it == "Post" })
+
+        val siblingOnly = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(secondComment),
+                    threads = listOf(secondThread),
+                    threadActions = ReviewThreadActions(enabled = true, replyState = openReply),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(siblingOnly.texts.any { it == "Second thread comment" })
+        assertFalse(siblingOnly.texts.any { it == "Reply to thread" })
+        assertFalse(siblingOnly.texts.any { it == "Post" })
+        assertTrue(siblingOnly.texts.any { it == "Reply" })
+
+        val failedReply = openReply.beginSubmit().failSubmit("Network error")
+        val withError = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(firstComment),
+                    threads = listOf(firstThread),
+                    threadActions = ReviewThreadActions(enabled = true, replyState = failedReply),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(withError.texts.any { it == "Reply to thread" })
+        assertTrue(withError.texts.any { it == "Network error" })
+
+        val submitting = openReply.beginSubmit()
+        val submittingUi = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(firstComment),
+                    threads = listOf(firstThread),
+                    threadActions = ReviewThreadActions(enabled = true, replyState = submitting),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(submittingUi.texts.any { it == "Reply to thread" })
+        assertTrue(
+            submittingUi.disabledTexts.any { it == "Cancel" },
+            "Cancel must be disabled while submitting: ${submittingUi.disabledTexts}"
+        )
+        assertTrue(
+            submittingUi.disabledTexts.any { it == "Post" },
+            "Post must be disabled while submitting: ${submittingUi.disabledTexts}"
+        )
+
+        val revokedThread = thread("PRRT_1", listOf(firstComment), canReply = false)
+        val revoked = renderScene(height = 700) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(firstComment),
+                    threads = listOf(revokedThread),
+                    threadActions = ReviewThreadActions(enabled = true, replyState = openReply),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(revoked.texts.any { it == "First thread comment" })
+        assertFalse(revoked.texts.any { it == "Reply to thread" })
+        assertFalse(revoked.texts.any { it == "Post" })
+        assertFalse(revoked.texts.any { it == "Reply" })
+    }
+
+    @Test
     fun fullScreenEditorShowsIconOnlyPreviewAt360dp() {
         val rendered = renderScene(width = 360, height = 640) {
             MaxxingFullScreenEditorScaffold(
@@ -351,6 +456,38 @@ class MobileReviewActionsLayoutTest {
         assertTrue(
             previewBounds.top >= titleBounds.bottom,
             "Compact header should place Preview below the title row: title=$titleBounds preview=$previewBounds"
+        )
+    }
+
+    @Test
+    fun fullScreenEditorUsesCompactHeaderAndKeepsSubtitleAt411dp() {
+        val subtitle = "realidkroo/Mochy-Music #255"
+        val rendered = renderScene(width = 411, height = 640) {
+            MaxxingFullScreenEditorScaffold(
+                title = "Edit Pull Request",
+                subtitle = subtitle,
+                saveLabel = "Save",
+                canSave = true,
+                isSubmitting = false,
+                bodyValue = "Body",
+                onBodyChange = {},
+                bodyLabel = "Body (Markdown)",
+                onDismiss = {},
+                onSave = {},
+                supportsMarkdownPreview = true
+            )
+        }
+        val titleBounds = rendered.textBounds["Edit Pull Request"]
+        assertTrue(titleBounds != null, "Expected title text bounds")
+        assertTrue(titleBounds.right <= 411f, "Title overflowed 411dp viewport: $titleBounds")
+        val subtitleBounds = rendered.textBounds[subtitle]
+        assertTrue(subtitleBounds != null, "Expected subtitle text bounds")
+        assertTrue(subtitleBounds.right <= 411f, "Subtitle overflowed 411dp viewport: $subtitleBounds")
+        val previewBounds = rendered.descriptionBounds["Preview"]
+        assertTrue(previewBounds != null, "Expected Preview icon bounds")
+        assertTrue(
+            previewBounds.top >= titleBounds.bottom,
+            "Compact header should place Preview below the title row at 411dp: title=$titleBounds preview=$previewBounds"
         )
     }
 }

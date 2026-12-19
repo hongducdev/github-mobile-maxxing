@@ -851,4 +851,173 @@ class MobileReviewActionsNetworkTest {
         }
         assertEquals(0, requests)
     }
+
+    @Test
+    fun syncQuerySelectsPermissionFieldsNewestCommentsAndParsesFlagsIndependently() = runTest {
+        var syncQuery = ""
+        val engine = MockEngine { request ->
+            assertEquals("/graphql", request.url.encodedPath)
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            if (query.contains("reviewThreads") && query.contains("viewerViewedState")) {
+                syncQuery = query
+                val newestComments = (6..25).joinToString(",") { n ->
+                    """
+                    {
+                      "id": "PRC_$n",
+                      "body": "Comment $n",
+                      "createdAt": "2026-12-19T00:00:00Z",
+                      "state": "SUBMITTED",
+                      "viewerCanUpdate": false,
+                      "viewerCanDelete": false,
+                      "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                      "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                    }
+                    """.trimIndent()
+                }
+                respond(
+                    content = """
+                        {
+                          "data": {
+                            "repository": {
+                              "pullRequest": {
+                                "files": {
+                                  "pageInfo": { "hasNextPage": false, "endCursor": null },
+                                  "nodes": [{ "path": "src/A.kt", "viewerViewedState": "UNVIEWED" }]
+                                },
+                                "reviews": { "nodes": [] },
+                                "reviewThreads": {
+                                  "nodes": [
+                                    {
+                                      "id": "PRRT_mixed_a",
+                                      "path": "src/A.kt",
+                                      "line": 10,
+                                      "originalLine": 10,
+                                      "startLine": null,
+                                      "diffSide": "RIGHT",
+                                      "subjectType": "LINE",
+                                      "isResolved": false,
+                                      "isOutdated": false,
+                                      "viewerCanReply": true,
+                                      "viewerCanResolve": false,
+                                      "viewerCanUnresolve": true,
+                                      "comments": { "nodes": [$newestComments] }
+                                    },
+                                    {
+                                      "id": "PRRT_mixed_b",
+                                      "path": "src/A.kt",
+                                      "line": 20,
+                                      "originalLine": 20,
+                                      "startLine": null,
+                                      "diffSide": "RIGHT",
+                                      "subjectType": "LINE",
+                                      "isResolved": false,
+                                      "isOutdated": false,
+                                      "viewerCanReply": false,
+                                      "viewerCanResolve": true,
+                                      "viewerCanUnresolve": false,
+                                      "comments": {
+                                        "nodes": [{
+                                          "id": "PRC_other",
+                                          "body": "Other",
+                                          "createdAt": "2026-12-19T00:00:00Z",
+                                          "state": "SUBMITTED",
+                                          "viewerCanUpdate": false,
+                                          "viewerCanDelete": false,
+                                          "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                                          "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                                        }]
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+            } else {
+                error("Unexpected query: $query")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val state = repo.getPullReviewSyncState("octo", "app", 74).getOrThrow()
+
+        assertTrue(syncQuery.contains("viewerCanReply"), "Sync query must select viewerCanReply")
+        assertTrue(syncQuery.contains("viewerCanResolve"), "Sync query must select viewerCanResolve")
+        assertTrue(syncQuery.contains("viewerCanUnresolve"), "Sync query must select viewerCanUnresolve")
+        assertTrue(syncQuery.contains("comments(last: 20)"), "Sync query must fetch newest thread comments")
+        assertFalse(syncQuery.contains("comments(first: 20)"), "Sync query must not fetch oldest-only thread comments")
+
+        val threadA = state.threads.first { it.id == "PRRT_mixed_a" }
+        assertTrue(threadA.viewerCanReply)
+        assertFalse(threadA.viewerCanResolve)
+        assertTrue(threadA.viewerCanUnresolve)
+        assertEquals(20, threadA.comments.size)
+        assertEquals("PRC_6", threadA.comments.first().id)
+        assertEquals("PRC_25", threadA.comments.last().id)
+
+        val threadB = state.threads.first { it.id == "PRRT_mixed_b" }
+        assertFalse(threadB.viewerCanReply)
+        assertTrue(threadB.viewerCanResolve)
+        assertFalse(threadB.viewerCanUnresolve)
+    }
+
+    @Test
+    fun threadReplyMutationPreservesPendingFlagFromCommentAndPendingReview() = runTest {
+        var call = 0
+        val engine = MockEngine { request ->
+            assertEquals("/graphql", request.url.encodedPath)
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            assertTrue(query.contains("addPullRequestReviewThreadReply"))
+            call++
+            val (commentState, reviewState) = when (call) {
+                1 -> "PENDING" to "PENDING"
+                2 -> "SUBMITTED" to "PENDING"
+                else -> "SUBMITTED" to "COMMENTED"
+            }
+            respond(
+                content = """
+                    {
+                      "data": {
+                        "addPullRequestReviewThreadReply": {
+                          "comment": {
+                            "id": "PRC_pending_$call",
+                            "path": "src/A.kt",
+                            "line": 12,
+                            "originalLine": 12,
+                            "startLine": null,
+                            "subjectType": "LINE",
+                            "body": "Reply body",
+                            "createdAt": "2026-12-19T00:01:00Z",
+                            "state": "$commentState",
+                            "viewerCanUpdate": true,
+                            "viewerCanDelete": true,
+                            "author": { "login": "reviewer", "avatarUrl": "", "url": "" },
+                            "pullRequestReview": { "id": "PRR_$call", "state": "$reviewState" }
+                          }
+                        }
+                      }
+                    }
+                """.trimIndent(),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+        val gql = GitHubGraphQlService(createClient(engine))
+
+        val pendingByState = gql.addPullRequestReviewThreadReply("PRRT_1", "Reply body")
+        assertTrue(pendingByState.isPending, "PENDING comment state must mark the reply pending")
+        val pendingByReview = gql.addPullRequestReviewThreadReply("PRRT_1", "Reply body")
+        assertTrue(pendingByReview.isPending, "PENDING pullRequestReview state must mark the reply pending")
+        val published = gql.addPullRequestReviewThreadReply("PRRT_1", "Reply body")
+        assertFalse(published.isPending, "Submitted comment on a published review must stay non-pending")
+    }
 }

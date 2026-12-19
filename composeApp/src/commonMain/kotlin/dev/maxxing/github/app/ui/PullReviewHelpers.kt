@@ -284,7 +284,8 @@ fun reviewThreadActionPermissions(
 
 /**
  * Normalizes a reply returned by `addPullRequestReviewThreadReply` into the same thread context
- * (path, line, side) and ensures it is treated as published immediately in local state.
+ * (path, line, side). The pending flag is preserved: when the viewer has a pending review GitHub
+ * attaches the reply to it, so local state must keep the Pending badge and draft actions.
  */
 fun normalizeThreadReplyComment(
     thread: PullReviewThread,
@@ -295,8 +296,7 @@ fun normalizeThreadReplyComment(
     originalLine = comment.originalLine ?: thread.originalLine,
     startLine = comment.startLine ?: thread.startLine,
     diffSide = comment.diffSide?.takeIf { it.isNotBlank() } ?: thread.diffSide,
-    subjectType = comment.subjectType.ifBlank { thread.subjectType },
-    isPending = false
+    subjectType = comment.subjectType.ifBlank { thread.subjectType }
 )
 
 fun appendThreadReply(
@@ -327,6 +327,62 @@ fun mergeReviewSyncRefresh(
     isLatest: Boolean,
     refreshed: PullReviewSyncState?
 ): PullReviewSyncState = if (isLatest && refreshed != null) refreshed else current
+
+data class ReviewSyncMergeResult(
+    val state: PullReviewSyncState,
+    val pendingLocalReplies: Map<String, List<PullReviewComment>>
+)
+
+/**
+ * Applies a fresh sync snapshot while re-attaching locally appended replies that the server
+ * snapshot does not yet contain (for example a reply beyond a truncated newest-comments page).
+ * Replies present in the snapshot are dropped from [pendingLocalReplies].
+ */
+fun mergeReviewSyncRefreshWithLocalReplies(
+    refreshed: PullReviewSyncState,
+    pendingLocalReplies: Map<String, List<PullReviewComment>>
+): ReviewSyncMergeResult {
+    if (pendingLocalReplies.isEmpty()) {
+        return ReviewSyncMergeResult(state = refreshed, pendingLocalReplies = emptyMap())
+    }
+    val remaining = linkedMapOf<String, List<PullReviewComment>>()
+    var merged = refreshed
+    pendingLocalReplies.forEach { (threadId, replies) ->
+        val validReplies = replies.filter { it.id.isNotBlank() }
+        if (validReplies.isEmpty()) return@forEach
+        val thread = merged.threads.firstOrNull { it.id == threadId }
+        if (thread == null) {
+            remaining[threadId] = validReplies
+            return@forEach
+        }
+        val existingIds = thread.comments.mapTo(HashSet()) { it.id }
+        val missing = validReplies.filter { it.id !in existingIds }
+        if (missing.isNotEmpty()) {
+            merged = merged.copy(
+                threads = merged.threads.map { existing ->
+                    if (existing.id == threadId) {
+                        existing.copy(comments = existing.comments + missing)
+                    } else {
+                        existing
+                    }
+                }
+            )
+            remaining[threadId] = missing
+        }
+    }
+    return ReviewSyncMergeResult(state = merged, pendingLocalReplies = remaining)
+}
+
+/**
+ * Filters published actionable threads for [filename] and groups them by target line
+ * (`null` for file-level threads). Pending-only draft threads are excluded.
+ */
+fun actionableThreadsByLine(
+    syncState: PullReviewSyncState,
+    filename: String
+): Map<Int?, List<PullReviewThread>> =
+    actionablePublishedThreads(syncState.threads.filter { it.path == filename })
+        .groupBy { if (it.subjectType == "FILE") null else (it.line ?: it.originalLine) }
 
 /**
  * Indexes all pending + submitted comments for a given [filename] by target line number (`null` for file-level).

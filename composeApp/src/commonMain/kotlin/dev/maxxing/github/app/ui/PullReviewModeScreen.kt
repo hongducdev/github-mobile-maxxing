@@ -155,7 +155,8 @@ internal fun PullReviewModeScreen(
     selectedMergeMethod: MergeMethod,
     onSelectMergeMethod: (MergeMethod) -> Unit,
     onSyncStateUpdated: (PullReviewSyncState) -> Unit,
-    onReloadDetail: () -> Unit,
+    onReloadDetail: (refreshReviewSync: Boolean) -> Unit,
+    reviewSyncSession: ReviewSyncSession,
     onMergeClick: (MergeMethod) -> Unit,
     onMessage: (String) -> Unit,
     onDismiss: () -> Unit,
@@ -180,8 +181,15 @@ internal fun PullReviewModeScreen(
     )
 
     var localSyncState by remember(syncState) { mutableStateOf(syncState ?: PullReviewSyncState()) }
+    var pendingLocalReplies by remember {
+        mutableStateOf<Map<String, List<PullReviewComment>>>(emptyMap())
+    }
     LaunchedEffect(syncState) {
-        if (syncState != null) localSyncState = syncState
+        if (syncState != null) {
+            val merged = mergeReviewSyncRefreshWithLocalReplies(syncState, pendingLocalReplies)
+            localSyncState = merged.state
+            pendingLocalReplies = merged.pendingLocalReplies
+        }
     }
 
     var wrapLines by remember { mutableStateOf(true) }
@@ -198,7 +206,9 @@ internal fun PullReviewModeScreen(
     var threadReplyState by remember { mutableStateOf(ReviewThreadReplyState()) }
     var threadActionBusyId by remember { mutableStateOf<String?>(null) }
     var resolvingThreadId by remember { mutableStateOf<String?>(null) }
-    val syncRequestGuard = remember { LatestRequestGuard() }
+    val actionsSource = remember(container, target.owner, target.repo, target.number) {
+        RepositoryPullReviewActionsSource(container.repository, target)
+    }
     val canManageThreads = container.repository.activeCapabilities().supportsGraphQl
 
     var reviewEvent by remember { mutableStateOf(ReviewEvent.APPROVE) }
@@ -215,18 +225,24 @@ internal fun PullReviewModeScreen(
     }
 
     suspend fun refreshSyncStateNow(forceRefresh: Boolean) {
-        val token = syncRequestGuard.next()
         syncBusy = true
-        val result = container.repository.getPullReviewSyncState(target.owner, target.repo, target.number, forceRefresh)
-        if (!syncRequestGuard.isLatest(token)) return
-        result.onSuccess { fresh ->
-            localSyncState = mergeReviewSyncRefresh(localSyncState, isLatest = true, refreshed = fresh)
-            onSyncStateUpdated(fresh)
-        }.onFailure { err ->
-            localSyncState = mergeReviewSyncRefresh(localSyncState, isLatest = true, refreshed = null)
-            onMessage(strings.errorMessage(err, strings.reviewModeSyncError))
-        }
+        val outcome = refreshReviewSyncState(
+            session = reviewSyncSession,
+            currentState = localSyncState,
+            pendingLocalReplies = pendingLocalReplies,
+            source = actionsSource,
+            forceRefresh = forceRefresh
+        )
+        if (!outcome.wasLatest) return
         syncBusy = false
+        localSyncState = outcome.state
+        pendingLocalReplies = outcome.pendingLocalReplies
+        val error = outcome.error
+        if (error != null) {
+            onMessage(strings.errorMessage(error, strings.reviewModeSyncError))
+        } else {
+            onSyncStateUpdated(outcome.state)
+        }
     }
 
     fun refreshSyncState(forceRefresh: Boolean = true) {
@@ -238,6 +254,23 @@ internal fun PullReviewModeScreen(
     }
 
     val currentEntry = entries.getOrNull(pagerState.currentPage)
+    val currentFilename = currentEntry?.file?.filename
+    LaunchedEffect(
+        threadReplyState.threadId,
+        threadReplyState.isSubmitting,
+        currentFilename,
+        localSyncState.threads,
+        canManageThreads
+    ) {
+        // Switching files (or losing reply permission) discards a non-submitting draft so an
+        // invisible composer can never swallow system back or be silently replaced later.
+        threadReplyState = reconcileThreadReplyState(
+            replyState = threadReplyState,
+            syncState = localSyncState,
+            canManageThreads = canManageThreads,
+            currentFilename = currentFilename
+        )
+    }
     val viewedCount = remember(entries, localSyncState.viewedStates) {
         countViewedFiles(entries, localSyncState.viewedStates)
     }
@@ -266,6 +299,7 @@ internal fun PullReviewModeScreen(
             val optimisticStates = previousStates.toMutableMap().apply {
                 put(path, if (nextViewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED)
             }
+            reviewSyncSession.markLocalMutation()
             localSyncState = localSyncState.copy(viewedStates = optimisticStates)
             onSyncStateUpdated(localSyncState)
 
@@ -350,7 +384,9 @@ internal fun PullReviewModeScreen(
                 showSubmitSheet = false
                 onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
                 refreshSyncState(forceRefresh = true)
-                onReloadDetail()
+                // Detail refresh must not fetch review sync too: Review Mode owns the guarded
+                // refresh so a delayed parent response cannot overwrite optimistic thread state.
+                onReloadDetail(false)
             }.onFailure { err ->
                 onMessage(strings.errorMessage(err, strings.issueReviewFailed))
             }
@@ -360,36 +396,34 @@ internal fun PullReviewModeScreen(
 
     fun toggleThreadResolved(thread: PullReviewThread) {
         if (threadActionBusyId != null || actionBusy || threadReplyState.isSubmitting) return
-        val resolutionAction = reviewThreadActionPermissions(thread, canManageThreads).resolutionAction ?: return
-        val shouldResolve = resolutionAction == ReviewThreadResolutionAction.RESOLVE
+        if (reviewThreadActionPermissions(thread, canManageThreads).resolutionAction == null) return
         threadActionBusyId = thread.id
         resolvingThreadId = thread.id
         scope.launch {
-            val result = if (shouldResolve) {
-                container.repository.resolvePullReviewThread(target.owner, target.repo, target.number, thread.id)
-            } else {
-                container.repository.unresolvePullReviewThread(target.owner, target.repo, target.number, thread.id)
-            }
-            if (result.isSuccess) {
-                val resolution = result.getOrThrow()
-                localSyncState = localSyncState.copy(
-                    threads = localSyncState.threads.map { existing ->
-                        if (existing.id == thread.id) existing.copy(isResolved = resolution.isResolved) else existing
-                    }
-                )
-                onSyncStateUpdated(localSyncState)
-                onMessage(
-                    if (resolution.isResolved) strings.reviewModeThreadResolved
-                    else strings.reviewModeThreadUnresolved
-                )
-                refreshSyncStateNow(forceRefresh = true)
-            } else {
-                onMessage(
-                    strings.errorMessage(
-                        result.exceptionOrNull() ?: IllegalStateException("Resolution update failed"),
-                        strings.reviewModeThreadUpdateFailed
+            val outcome = executeThreadResolution(
+                thread = thread,
+                currentState = localSyncState,
+                pendingLocalReplies = pendingLocalReplies,
+                canManageThreads = canManageThreads,
+                source = actionsSource,
+                session = reviewSyncSession
+            )
+            localSyncState = outcome.syncState
+            pendingLocalReplies = outcome.pendingLocalReplies
+            if (outcome.started) {
+                val error = outcome.error
+                if (error != null) {
+                    onMessage(strings.errorMessage(error, strings.reviewModeThreadUpdateFailed))
+                } else {
+                    onSyncStateUpdated(outcome.syncState)
+                    onMessage(
+                        if (outcome.isResolved == true) strings.reviewModeThreadResolved
+                        else strings.reviewModeThreadUnresolved
                     )
-                )
+                    outcome.refreshError?.let {
+                        onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
+                    }
+                }
             }
             resolvingThreadId = null
             threadActionBusyId = null
@@ -399,32 +433,33 @@ internal fun PullReviewModeScreen(
     fun submitThreadReply(thread: PullReviewThread) {
         if (threadActionBusyId != null || actionBusy || !threadReplyState.canSubmit) return
         if (!reviewThreadActionPermissions(thread, canManageThreads).canReply) return
-        val body = threadReplyState.body.trim()
-        if (body.isBlank()) return
-        threadReplyState = threadReplyState.beginSubmit()
+        val initialReplyState = threadReplyState
         threadActionBusyId = thread.id
         scope.launch {
-            val result = container.repository.replyToPullReviewThread(
-                owner = target.owner,
-                repo = target.repo,
-                number = target.number,
-                threadId = thread.id,
-                body = body
+            val outcome = executeThreadReply(
+                thread = thread,
+                replyState = initialReplyState,
+                currentState = localSyncState,
+                pendingLocalReplies = pendingLocalReplies,
+                canManageThreads = canManageThreads,
+                source = actionsSource,
+                session = reviewSyncSession
             )
-            if (result.isSuccess) {
-                val reply = result.getOrThrow()
-                localSyncState = appendThreadReply(localSyncState, thread, reply)
-                onSyncStateUpdated(localSyncState)
-                threadReplyState = threadReplyState.succeedSubmit()
+            localSyncState = outcome.syncState
+            pendingLocalReplies = outcome.pendingLocalReplies
+            val replyError = outcome.replyError
+            threadReplyState = replyError?.let {
+                outcome.replyState.failSubmit(strings.errorMessage(it, strings.reviewModeReplyFailed))
+            } ?: outcome.replyState
+            if (outcome.posted) {
+                onSyncStateUpdated(outcome.syncState)
                 onMessage(strings.reviewModeReplyPosted)
-                refreshSyncStateNow(forceRefresh = true)
-            } else {
-                val message = strings.errorMessage(
-                    result.exceptionOrNull() ?: IllegalStateException("Reply failed"),
-                    strings.reviewModeReplyFailed
-                )
-                threadReplyState = threadReplyState.failSubmit(message)
-                onMessage(message)
+            }
+            replyError?.let {
+                onMessage(strings.errorMessage(it, strings.reviewModeReplyFailed))
+            }
+            outcome.refreshError?.let {
+                onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
             }
             threadActionBusyId = null
         }
@@ -454,11 +489,22 @@ internal fun PullReviewModeScreen(
     )
 
     val hasAnyOverlay = composerState.draft != null || showFilesSheet || showSubmitSheet || showDiscardPendingConfirm
+    val replyComposerVisible = isReplyComposerVisible(
+        replyState = threadReplyState,
+        syncState = localSyncState,
+        canManageThreads = canManageThreads,
+        currentFilename = currentFilename
+    )
+    val backDecision = reviewModeBackDecision(
+        hasBlockingOverlay = hasAnyOverlay,
+        replyState = threadReplyState,
+        replyComposerVisible = replyComposerVisible
+    )
 
     MaxxingPredictiveBackContainer(
-        enabled = !hasAnyOverlay,
+        enabled = backDecision.enabled,
         onBack = {
-            when (reviewModeBackAction(hasAnyOverlay, threadReplyState)) {
+            when (backDecision.action) {
                 ReviewModeBackAction.CANCEL_REPLY -> threadReplyState = threadReplyState.cancel()
                 ReviewModeBackAction.DISMISS -> onDismiss()
                 ReviewModeBackAction.NONE -> Unit
@@ -617,10 +663,8 @@ internal fun PullReviewModeScreen(
                             val commentsByLine = remember(localSyncState, filename) {
                                 collectReviewCommentsForFile(localSyncState, filename)
                             }
-                            val threadsByLine = remember(localSyncState.threads, filename) {
-                                actionablePublishedThreads(
-                                    localSyncState.threads.filter { it.path == filename }
-                                ).groupBy { if (it.subjectType == "FILE") null else (it.line ?: it.originalLine) }
+                            val threadsByLine = remember(localSyncState, filename) {
+                                actionableThreadsByLine(localSyncState, filename)
                             }
                             val isCollapsed = entry.autoCollapsed && manuallyExpandedCollapsed[filename] != true
 
@@ -666,7 +710,6 @@ internal fun PullReviewModeScreen(
 
                 // Bottom MD3E Floating Toolbar for one-handed review
                 if (entries.isNotEmpty()) {
-                    val currentFilename = currentEntry?.file?.filename
                     val isCurrentViewed = currentFilename != null &&
                         localSyncState.viewedStates[currentFilename] == FileViewedState.VIEWED
                     val hasPrev = pagerState.currentPage > 0
@@ -1863,6 +1906,7 @@ private fun ReviewThreadCommentCard(
     val graphitePalette = LocalGraphitePalette.current
     val colorScheme = MaterialTheme.colorScheme
     val permissions = reviewThreadActionPermissions(thread, threadActions.enabled)
+    val composerVisible = permissions.canReply && threadActions.replyState.threadId == thread.id
     Card(
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(
@@ -1902,14 +1946,15 @@ private fun ReviewThreadCommentCard(
                 onDeletePending = onDeletePending
             )
             val threadBusy = threadActions.globalBusy || threadActions.busyThreadId != null
-            if (permissions.hasAnyAction) {
+            val showReplyAction = permissions.canReply && !composerVisible
+            if (showReplyAction || permissions.resolutionAction != null) {
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
-                    if (permissions.canReply) {
+                    if (showReplyAction) {
                         TextButton(
                             enabled = !threadBusy,
                             onClick = { threadActions.onReplyClick(thread) },
@@ -1969,10 +2014,11 @@ private fun ReviewThreadCommentCard(
                     }
                 }
             }
-            if (threadActions.replyState.threadId == thread.id) {
+            if (composerVisible) {
                 ReviewThreadReplyComposer(
                     thread = thread,
-                    threadActions = threadActions
+                    threadActions = threadActions,
+                    canReply = permissions.canReply
                 )
             }
         }
@@ -2062,7 +2108,8 @@ private fun ReviewInlineComments(
 @Composable
 private fun ReviewThreadReplyComposer(
     thread: PullReviewThread,
-    threadActions: ReviewThreadActions
+    threadActions: ReviewThreadActions,
+    canReply: Boolean
 ) {
     val strings = appStrings()
     val reply = threadActions.replyState
@@ -2112,7 +2159,7 @@ private fun ReviewThreadReplyComposer(
                 }
                 Spacer(Modifier.width(6.dp))
                 Button(
-                    enabled = reply.canSubmit && !replyBusy,
+                    enabled = canReply && reply.canSubmit && !replyBusy,
                     onClick = { threadActions.onSubmitReply(thread) }
                 ) {
                     if (reply.isSubmitting) {

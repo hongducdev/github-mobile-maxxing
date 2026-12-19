@@ -665,7 +665,7 @@ class GitHubGraphQlService(
                       viewerCanReply
                       viewerCanResolve
                       viewerCanUnresolve
-                      comments(first: 20) {
+                      comments(last: 20) {
                         nodes {
                           id
                           body
