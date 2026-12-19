@@ -137,7 +137,8 @@ internal data class ReviewModeBackDecision(
 internal fun reviewModeBackDecision(
     hasBlockingOverlay: Boolean,
     replyState: ReviewThreadReplyState,
-    replyComposerVisible: Boolean
+    replyComposerVisible: Boolean,
+    dismissBlocked: Boolean = false
 ): ReviewModeBackDecision = when {
     hasBlockingOverlay -> ReviewModeBackDecision(
         enabled = false,
@@ -150,6 +151,10 @@ internal fun reviewModeBackDecision(
     replyState.threadId != null && replyComposerVisible -> ReviewModeBackDecision(
         enabled = true,
         action = ReviewModeBackAction.CANCEL_REPLY
+    )
+    dismissBlocked -> ReviewModeBackDecision(
+        enabled = true,
+        action = ReviewModeBackAction.NONE
     )
     else -> ReviewModeBackDecision(
         enabled = true,

@@ -10,10 +10,13 @@ import dev.maxxing.github.model.UserSummary
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -691,7 +694,7 @@ class PullReviewActionsControllerTest {
         assertEquals(optimistic, staleOutcome.state)
         assertFalse(coordinator.isBusy, "Superseded completion must clear its busy count")
         assertEquals(0, coordinator.activeRequests)
-        assertEquals(0, activeHistory.last())
+        assertEquals(listOf(1, 2, 1, 0), activeHistory)
     }
 
     @Test
@@ -785,5 +788,518 @@ class PullReviewActionsControllerTest {
             reconcileThreadReplyState(submitting, state, canManageThreads = true, currentFilename = "src/B.kt"),
             "An in-flight reply cannot be cancelled by a page switch"
         )
+    }
+
+    @Test
+    fun failedReplyRefreshWithNewerLiveStateMergesDeltaInsteadOfRestoringStaleSnapshot() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val original = thread(comments = listOf(comment("c1")))
+        val pendingReply = comment("c2", body = "Reply", isPending = true)
+        val refreshGate = CompletableDeferred<Result<PullReviewSyncState>>()
+        source.replyResult = { _, _ -> Result.success(pendingReply) }
+        source.fetchSync = { refreshGate.await() }
+        var liveState = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED),
+            threads = listOf(original)
+        )
+        val replyJob = async {
+            executeThreadReply(
+                thread = original,
+                replyState = ReviewThreadReplyState().open(original.id).updateBody("Reply"),
+                currentState = { liveState },
+                pendingLocalReplies = emptyMap(),
+                canManageThreads = true,
+                source = source,
+                session = session
+            )
+        }
+        runCurrent()
+        // A newer live state change that did not bump the session token.
+        liveState = liveState.copy(viewedStates = mapOf("src/A.kt" to FileViewedState.DISMISSED))
+        refreshGate.complete(Result.failure(IllegalStateException("refresh failed")))
+        val outcome = replyJob.await()
+
+        assertTrue(outcome.posted)
+        assertNotNull(outcome.refreshError)
+        assertTrue(outcome.refreshWasLatest)
+        assertNull(outcome.refreshedState, "Failed refresh must not be exposed as refreshedState")
+        val resolved = outcome.resolveState(liveState)
+        assertEquals(FileViewedState.DISMISSED, resolved.viewedStates["src/A.kt"])
+        assertEquals(listOf("c1", "c2"), resolved.threads.single().comments.map { it.id })
+        assertTrue(resolved.threads.single().comments.last().isPending)
+    }
+
+    @Test
+    fun failedResolutionRefreshWithNewerLiveStateMergesDeltaInsteadOfRestoringStaleSnapshot() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val unresolvedThread = thread(canResolve = true)
+        val refreshGate = CompletableDeferred<Result<PullReviewSyncState>>()
+        source.resolveResult = { threadId -> Result.success(PullReviewThreadResolution(threadId, isResolved = true)) }
+        source.fetchSync = { refreshGate.await() }
+        var liveState = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED),
+            threads = listOf(unresolvedThread)
+        )
+        val resolveJob = async {
+            executeThreadResolution(
+                threadId = unresolvedThread.id,
+                currentState = { liveState },
+                pendingLocalReplies = emptyMap(),
+                canManageThreads = true,
+                source = source,
+                session = session
+            )
+        }
+        runCurrent()
+        liveState = liveState.copy(viewedStates = mapOf("src/A.kt" to FileViewedState.DISMISSED))
+        refreshGate.complete(Result.failure(IllegalStateException("refresh failed")))
+        val outcome = resolveJob.await()
+
+        assertTrue(outcome.started)
+        assertTrue(outcome.refreshWasLatest)
+        assertNotNull(outcome.refreshError)
+        assertNull(outcome.refreshedState, "Failed refresh must not be exposed as refreshedState")
+        val resolved = outcome.resolveState(liveState)
+        assertEquals(FileViewedState.DISMISSED, resolved.viewedStates["src/A.kt"])
+        assertTrue(resolved.threads.single().isResolved)
+    }
+
+    @Test
+    fun markViewedSuccessRunsGuardedReplacementRefreshAndAppliesSnapshot() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val activeHistory = mutableListOf<Int>()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source) { activeHistory += it }
+        val fresh = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.VIEWED),
+            threads = listOf(thread())
+        )
+        val fetchFlags = mutableListOf<Boolean>()
+        source.fetchSync = { force ->
+            fetchFlags += force
+            Result.success(fresh)
+        }
+        var liveState = PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED))
+        val change = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = change.optimisticState
+        val published = mutableListOf<PullReviewSyncState>()
+
+        val result = executeFileViewedMutation(
+            pullRequestId = "PR_1",
+            change = change,
+            currentState = { liveState },
+            pendingLocalReplies = { emptyMap() },
+            applyState = { liveState = it },
+            publishState = { published += it },
+            source = source,
+            session = session,
+            coordinator = coordinator,
+            onViewedError = { error("unexpected viewed error") },
+            onSyncError = { error("unexpected sync error") }
+        )
+
+        assertTrue(result.succeeded)
+        assertTrue(result.refreshApplied)
+        assertNull(result.refreshError)
+        assertEquals(1, source.setViewedCalls)
+        assertEquals(listOf(true), fetchFlags)
+        assertEquals(fresh, liveState)
+        assertEquals(listOf(fresh), published)
+        assertEquals(0, coordinator.activeRequests)
+        assertEquals(listOf(1, 0), activeHistory)
+    }
+
+    @Test
+    fun markViewedFailureRevertsMatchingOptimisticStateAndRecoversDroppedPostSubmitSnapshot() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val activeHistory = mutableListOf<Int>()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source) { activeHistory += it }
+        val thread = thread(comments = listOf(comment("c1")))
+        val pendingReply = comment("c2", body = "Just posted", isPending = true)
+        val pendingReview = PendingPullReview(id = "PRR_pending", comments = emptyList())
+        val initial = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED),
+            pendingReview = pendingReview.copy(comments = listOf(pendingReply)),
+            threads = listOf(thread.copy(comments = listOf(comment("c1"), pendingReply)))
+        )
+        val recoveryServer = PullReviewSyncState(
+            viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED),
+            pendingReview = pendingReview,
+            threads = listOf(thread, thread(id = "PRRT_new", comments = listOf(comment("new"))))
+        )
+        var liveState = initial
+        val pendingMap = mapOf("PRRT_1" to listOf(pendingReply))
+        val published = mutableListOf<PullReviewSyncState>()
+        val viewedErrors = mutableListOf<Throwable>()
+        var staleParentToken: Int? = null
+        source.setViewedResult = { _, _, _ ->
+            staleParentToken = session.beginRefresh()
+            Result.failure(IllegalStateException("HTTP 403"))
+        }
+        source.fetchSync = { force ->
+            assertTrue(force)
+            Result.success(recoveryServer)
+        }
+
+        val change = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = change.optimisticState
+        assertEquals(FileViewedState.VIEWED, liveState.viewedStates["src/A.kt"])
+
+        val result = executeFileViewedMutation(
+            pullRequestId = "PR_1",
+            change = change,
+            currentState = { liveState },
+            pendingLocalReplies = { pendingMap },
+            applyState = { liveState = it },
+            publishState = { published += it },
+            source = source,
+            session = session,
+            coordinator = coordinator,
+            onViewedError = { viewedErrors += it },
+            onSyncError = { error("unexpected sync error") }
+        )
+
+        assertFalse(result.succeeded)
+        assertTrue(result.refreshApplied)
+        assertNotNull(result.error)
+        assertEquals("HTTP 403", result.error.message)
+        assertEquals(1, viewedErrors.size)
+        assertEquals(1, source.fetchCalls)
+        assertNotNull(staleParentToken)
+        assertFalse(session.isLatest(staleParentToken), "Failure revert must invalidate older refreshes")
+        assertEquals(2, published.size)
+        assertEquals(FileViewedState.UNVIEWED, published.first().viewedStates["src/A.kt"])
+        assertEquals(listOf("c1", "c2"), published.first().threads.first().comments.map { it.id })
+        val recovered = published.last()
+        assertEquals(listOf("PRRT_1", "PRRT_new"), recovered.threads.map { it.id })
+        assertEquals(listOf("c1", "c2"), recovered.threads.first().comments.map { it.id })
+        assertEquals(listOf("c2"), recovered.pendingReview?.comments?.map { it.id })
+        assertEquals(recovered, liveState)
+        assertEquals(listOf("c2"), pendingMap["PRRT_1"]?.map { it.id })
+        assertEquals(listOf(1, 0), activeHistory)
+    }
+
+    @Test
+    fun markViewedFailureDoesNotClobberNewerLiveViewedState() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var liveState = PullReviewSyncState(viewedStates = mapOf("src/A.kt" to FileViewedState.UNVIEWED))
+        val published = mutableListOf<PullReviewSyncState>()
+        val syncErrors = mutableListOf<Throwable>()
+        source.setViewedResult = { _, _, _ ->
+            liveState = liveState.copy(viewedStates = mapOf("src/A.kt" to FileViewedState.DISMISSED))
+            Result.failure(IllegalStateException("403"))
+        }
+        source.fetchSync = { Result.failure(IllegalStateException("recovery offline")) }
+
+        val change = beginFileViewedMutation(liveState, "src/A.kt", nextViewed = true, session = session)
+        liveState = change.optimisticState
+        val result = executeFileViewedMutation(
+            pullRequestId = "PR_1",
+            change = change,
+            currentState = { liveState },
+            pendingLocalReplies = { emptyMap() },
+            applyState = { liveState = it },
+            publishState = { published += it },
+            source = source,
+            session = session,
+            coordinator = coordinator,
+            onViewedError = {},
+            onSyncError = { syncErrors += it }
+        )
+
+        assertFalse(result.succeeded)
+        assertFalse(result.refreshApplied)
+        assertNotNull(result.refreshError)
+        assertEquals(1, source.fetchCalls, "Recovery refresh must still run after skipped revert")
+        assertEquals(1, syncErrors.size)
+        assertTrue(published.isEmpty(), "Skipped revert must not publish a stale state")
+        assertEquals(FileViewedState.DISMISSED, liveState.viewedStates["src/A.kt"])
+    }
+
+    @Test
+    fun coordinatorClearsBusyWhenFetchThrowsOrIsCancelled() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val history = mutableListOf<Int>()
+        val coordinator = ReviewSyncRefreshCoordinator(session, source) { history += it }
+
+        source.fetchSync = { throw IllegalStateException("fetch boom") }
+        assertFailsWith<IllegalStateException> {
+            coordinator.run({ PullReviewSyncState() }, { emptyMap() }, forceRefresh = true)
+        }
+        assertFalse(coordinator.isBusy)
+        assertEquals(0, coordinator.activeRequests)
+        assertEquals(listOf(1, 0), history)
+
+        val gate = CompletableDeferred<Result<PullReviewSyncState>>()
+        source.fetchSync = { gate.await() }
+        val job = launch {
+            coordinator.run({ PullReviewSyncState() }, { emptyMap() }, forceRefresh = true)
+        }
+        runCurrent()
+        assertTrue(coordinator.isBusy)
+        assertEquals(1, coordinator.activeRequests)
+        job.cancelAndJoin()
+        assertFalse(coordinator.isBusy)
+        assertEquals(0, coordinator.activeRequests)
+        assertEquals(listOf(1, 0, 1, 0), history)
+    }
+
+    @Test
+    fun threadReplySubmissionControllerClaimsSynchronouslyBeforeGatedNetwork() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val targetThread = thread(canReply = true)
+        val refreshedComment = comment("c2", body = "Reply body", isPending = true)
+        var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
+        var actionBusy = false
+        var liveState = PullReviewSyncState(threads = listOf(targetThread))
+        var pending: Map<String, List<PullReviewComment>> = emptyMap()
+        val messages = mutableListOf<String>()
+        val posted = mutableListOf<ThreadReplyOutcome>()
+        val gate = CompletableDeferred<Result<PullReviewComment>>()
+        var observedSubmittingInsideNetwork = false
+        var observedBusyInsideNetwork = false
+        source.replyResult = { _, _ ->
+            observedSubmittingInsideNetwork = replyUi.isSubmitting && replyUi.busyThreadId == targetThread.id
+            observedBusyInsideNetwork = actionBusy
+            gate.await()
+        }
+        source.fetchSync = {
+            Result.success(
+                PullReviewSyncState(
+                    threads = listOf(
+                        targetThread.copy(comments = targetThread.comments + refreshedComment)
+                    )
+                )
+            )
+        }
+        val controller = ThreadReplySubmissionController(
+            source = source,
+            session = session,
+            canManageThreads = { true },
+            isActionBusy = { actionBusy },
+            currentState = { liveState },
+            pendingLocalReplies = { pending },
+            getReplyUi = { replyUi },
+            setReplyUi = { replyUi = it },
+            setActionBusy = { actionBusy = it },
+            errorMessage = { it.message ?: "reply failed" },
+            syncErrorMessage = { it.message ?: "sync failed" },
+            interruptedMessage = "interrupted",
+            onPosted = { outcome ->
+                posted += outcome
+                liveState = outcome.resolveState(liveState)
+                pending = outcome.pendingLocalReplies
+            },
+            onPostedMessage = { messages += "posted" },
+            onReplyError = { messages += it },
+            onSyncError = { messages += it }
+        )
+
+        val claim = assertNotNull(controller.claim(targetThread))
+        assertTrue(claim.replyState.isSubmitting)
+        assertTrue(replyUi.isSubmitting, "Submit must be claimed synchronously before network launch")
+        assertEquals(targetThread.id, replyUi.busyThreadId)
+        assertTrue(actionBusy)
+
+        val job = launch { controller.execute(targetThread, claim) }
+        runCurrent()
+        assertEquals(1, source.replyCalls)
+        assertTrue(observedSubmittingInsideNetwork, "Network started before reply submitting state")
+        assertTrue(observedBusyInsideNetwork, "Network started before action busy state")
+        assertTrue(replyUi.isSubmitting)
+        assertTrue(actionBusy)
+        assertEquals(0, source.fetchCalls, "Refresh must wait for reply response")
+
+        gate.complete(Result.success(refreshedComment))
+        job.join()
+        assertFalse(replyUi.isSubmitting)
+        assertNull(replyUi.busyThreadId)
+        assertFalse(actionBusy)
+        assertNull(replyUi.replyState.threadId)
+        assertEquals(1, posted.size)
+        assertTrue(posted.single().posted)
+        assertTrue(messages.contains("posted"))
+        assertEquals(listOf("c1", "c2"), liveState.threads.single().comments.map { it.id })
+        assertTrue(pending.isEmpty(), "Confirmed reply must leave local retention")
+    }
+
+    @Test
+    fun threadReplySubmissionControllerClearsBusyAndSurfacesErrorOnException() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val targetThread = thread(canReply = true)
+        var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
+        var actionBusy = false
+        val messages = mutableListOf<String>()
+        source.replyResult = { _, _ -> throw IllegalStateException("network boom") }
+        val controller = ThreadReplySubmissionController(
+            source = source,
+            session = session,
+            canManageThreads = { true },
+            isActionBusy = { actionBusy },
+            currentState = { PullReviewSyncState(threads = listOf(targetThread)) },
+            pendingLocalReplies = { emptyMap() },
+            getReplyUi = { replyUi },
+            setReplyUi = { replyUi = it },
+            setActionBusy = { actionBusy = it },
+            errorMessage = { it.message ?: "reply failed" },
+            syncErrorMessage = { it.message ?: "sync failed" },
+            interruptedMessage = "interrupted",
+            onPosted = { error("must not post") },
+            onPostedMessage = { error("must not post") },
+            onReplyError = { messages += it },
+            onSyncError = { messages += it }
+        )
+
+        val claim = assertNotNull(controller.claim(targetThread))
+        controller.execute(targetThread, claim)
+
+        assertFalse(replyUi.isSubmitting)
+        assertNull(replyUi.busyThreadId)
+        assertFalse(actionBusy)
+        assertEquals(targetThread.id, replyUi.replyState.threadId)
+        assertEquals("Reply body", replyUi.replyState.body)
+        assertEquals("network boom", replyUi.replyState.errorMessage)
+        assertTrue(replyUi.replyState.canSubmit)
+        assertEquals(listOf("network boom"), messages)
+        assertEquals(0, source.fetchCalls)
+    }
+
+    @Test
+    fun threadReplySubmissionControllerClearsBusyWhenCancelled() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val targetThread = thread(canReply = true)
+        var replyUi = ThreadReplyUiState().open(targetThread.id).updateBody("Reply body")
+        var actionBusy = false
+        val gate = CompletableDeferred<Result<PullReviewComment>>()
+        source.replyResult = { _, _ -> gate.await() }
+        val controller = ThreadReplySubmissionController(
+            source = source,
+            session = session,
+            canManageThreads = { true },
+            isActionBusy = { actionBusy },
+            currentState = { PullReviewSyncState(threads = listOf(targetThread)) },
+            pendingLocalReplies = { emptyMap() },
+            getReplyUi = { replyUi },
+            setReplyUi = { replyUi = it },
+            setActionBusy = { actionBusy = it },
+            errorMessage = { it.message ?: "reply failed" },
+            syncErrorMessage = { it.message ?: "sync failed" },
+            interruptedMessage = "interrupted",
+            onPosted = { error("must not post") },
+            onPostedMessage = { error("must not post") },
+            onReplyError = {},
+            onSyncError = {}
+        )
+
+        val claim = assertNotNull(controller.claim(targetThread))
+        val job = launch { controller.execute(targetThread, claim) }
+        runCurrent()
+        assertTrue(replyUi.isSubmitting)
+        assertTrue(actionBusy)
+        job.cancelAndJoin()
+        assertFalse(replyUi.isSubmitting)
+        assertNull(replyUi.busyThreadId)
+        assertFalse(actionBusy)
+        assertEquals("Reply body", replyUi.replyState.body)
+    }
+
+    @Test
+    fun reviewModeCanDismissRequiresNoInFlightMutations() {
+        val idle = ThreadReplyUiState()
+        assertTrue(reviewModeCanDismiss(false, null, idle, 0))
+        assertFalse(reviewModeCanDismiss(true, null, idle, 0))
+        assertFalse(reviewModeCanDismiss(false, "PRRT_1", idle, 0))
+        assertFalse(reviewModeCanDismiss(false, null, idle, 1))
+        assertFalse(
+            reviewModeCanDismiss(false, null, idle.copy(busyThreadId = "PRRT_1", isSubmitting = false), 0)
+        )
+        val submitting = assertNotNull(
+            idle.open("PRRT_1").updateBody("Draft").startSubmit(thread(canReply = true), canManageThreads = true)
+        )
+        assertFalse(reviewModeCanDismiss(false, null, submitting, 0))
+        assertTrue(reviewModeCanDismiss(false, null, idle, 0))
+    }
+
+    @Test
+    fun parentEchoRetainsPendingReplyUntilServerSnapshotObservesIt() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val targetThread = thread(comments = listOf(comment("c1")))
+        val pendingReply = comment("c2", body = "Just posted", isPending = true)
+        var pendingMap: Map<String, List<PullReviewComment>> = mapOf("PRRT_1" to listOf(pendingReply))
+        var localState = PullReviewSyncState(threads = listOf(targetThread))
+        var lastPublished: PullReviewSyncState? = null
+        var parentSyncState: PullReviewSyncState? = null
+
+        fun publish(state: PullReviewSyncState) {
+            lastPublished = state
+            parentSyncState = state
+        }
+
+        suspend fun runServerRefresh(server: PullReviewSyncState) {
+            source.fetchSync = { Result.success(server) }
+            val outcome = refreshReviewSyncState(session, localState, pendingMap, source, forceRefresh = true)
+            assertTrue(outcome.wasLatest)
+            localState = outcome.state
+            pendingMap = outcome.pendingLocalReplies
+            publish(localState)
+            // First parent update is the echo of our publish: must not prune retention.
+            assertNull(
+                applyParentSyncState(
+                    incoming = parentSyncState ?: error("parent state missing"),
+                    pendingLocalReplies = pendingMap,
+                    lastPublishedState = lastPublished
+                )
+            )
+        }
+
+        // Two refresh + parent echo cycles where the server snapshot still omits the reply.
+        val omittedSnapshot = PullReviewSyncState(threads = listOf(targetThread))
+        runServerRefresh(omittedSnapshot)
+        assertEquals(listOf("c2"), pendingMap["PRRT_1"]?.map { it.id })
+        assertEquals(listOf("c1", "c2"), localState.threads.single().comments.map { it.id })
+
+        runServerRefresh(omittedSnapshot.copy(threads = listOf(targetThread.copy(isResolved = true))))
+        assertEquals(listOf("c2"), pendingMap["PRRT_1"]?.map { it.id })
+        assertTrue(localState.threads.single().isResolved)
+        assertEquals(listOf("c1", "c2"), localState.threads.single().comments.map { it.id })
+
+        // A parent-owned raw snapshot (different reference) that omits the reply reattaches it.
+        val rawParentSnapshot = PullReviewSyncState(
+            threads = listOf(targetThread.copy(isResolved = true))
+        )
+        val appliedRaw = assertNotNull(
+            applyParentSyncState(rawParentSnapshot, pendingMap, lastPublished)
+        )
+        assertTrue(appliedRaw.shouldPublish)
+        assertEquals(listOf("c1", "c2"), appliedRaw.localState.threads.single().comments.map { it.id })
+        assertEquals(listOf("c2"), appliedRaw.pendingLocalReplies["PRRT_1"]?.map { it.id })
+
+        // Eventually the server snapshot includes the reply: retention is pruned.
+        val confirmedServer = PullReviewSyncState(
+            threads = listOf(
+                targetThread.copy(
+                    isResolved = true,
+                    comments = listOf(comment("c1"), pendingReply)
+                )
+            )
+        )
+        val mergedFinal = mergeReviewSyncRefreshWithLocalReplies(confirmedServer, pendingMap)
+        assertTrue(mergedFinal.pendingLocalReplies.isEmpty())
+        val appliedFinal = assertNotNull(
+            applyParentSyncState(confirmedServer, mergedFinal.pendingLocalReplies, lastPublished)
+        )
+        assertFalse(appliedFinal.shouldPublish)
+        assertTrue(appliedFinal.pendingLocalReplies.isEmpty())
+        assertEquals(listOf("c1", "c2"), appliedFinal.localState.threads.single().comments.map { it.id })
     }
 }

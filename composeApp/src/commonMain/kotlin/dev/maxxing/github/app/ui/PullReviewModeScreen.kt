@@ -20,9 +20,11 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
@@ -34,6 +36,8 @@ import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.selection.SelectionContainer
@@ -73,7 +77,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -82,6 +88,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.ArrowLeft
 import com.composables.icons.lucide.ArrowRight
@@ -142,6 +149,20 @@ import dev.maxxing.github.ui.theme.GraphiteContrast
 import dev.maxxing.github.ui.theme.LocalGraphitePalette
 import kotlinx.coroutines.launch
 
+@Composable
+internal fun ReviewModeCloseButton(
+    enabled: Boolean,
+    onDismiss: () -> Unit
+) {
+    val strings = appStrings()
+    IconButton(
+        onClick = { if (enabled) onDismiss() },
+        enabled = enabled
+    ) {
+        Icon(Lucide.X, contentDescription = strings.reviewModeCloseDesc)
+    }
+}
+
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalMaterial3Api::class)
 @Composable
 internal fun PullReviewModeScreen(
@@ -184,17 +205,33 @@ internal fun PullReviewModeScreen(
     var pendingLocalReplies by remember {
         mutableStateOf<Map<String, List<PullReviewComment>>>(emptyMap())
     }
+    var lastPublishedSyncState by remember { mutableStateOf<PullReviewSyncState?>(null) }
+
+    fun publishLocalSyncState(state: PullReviewSyncState) {
+        lastPublishedSyncState = state
+        onSyncStateUpdated(state)
+    }
+
     LaunchedEffect(syncState) {
-        if (syncState != null) {
-            val merged = mergeReviewSyncRefreshWithLocalReplies(syncState, pendingLocalReplies)
-            localSyncState = merged.state
-            pendingLocalReplies = merged.pendingLocalReplies
+        val incoming = syncState ?: return@LaunchedEffect
+        val applied = applyParentSyncState(
+            incoming = incoming,
+            pendingLocalReplies = pendingLocalReplies,
+            lastPublishedState = lastPublishedSyncState
+        ) ?: return@LaunchedEffect
+        localSyncState = applied.localState
+        pendingLocalReplies = applied.pendingLocalReplies
+        if (applied.shouldPublish) {
+            publishLocalSyncState(applied.localState)
+        } else {
+            lastPublishedSyncState = null
         }
     }
 
     var wrapLines by remember { mutableStateOf(true) }
     var activeSyncRequests by remember { mutableStateOf(0) }
     var actionBusy by remember { mutableStateOf(false) }
+    var viewedMutationsInFlight by remember { mutableStateOf(0) }
     val manuallyExpandedCollapsed = remember(target) { mutableStateMapOf<String, Boolean>() }
 
     var showFilesSheet by remember { mutableStateOf(false) }
@@ -242,7 +279,7 @@ internal fun PullReviewModeScreen(
         if (error != null) {
             onMessage(strings.errorMessage(error, strings.reviewModeSyncError))
         } else {
-            onSyncStateUpdated(outcome.state)
+            publishLocalSyncState(outcome.state)
         }
     }
 
@@ -294,43 +331,53 @@ internal fun PullReviewModeScreen(
         val entry = currentEntry
         if (entry != null && !actionBusy) {
             val path = entry.file.filename
-            val currentlyViewed = localSyncState.viewedStates[path] == FileViewedState.VIEWED
-            val nextViewed = !currentlyViewed
-            val previousViewed = localSyncState.viewedStates[path] ?: FileViewedState.UNVIEWED
-            val optimisticViewed = if (nextViewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED
-            val optimisticStates = localSyncState.viewedStates + (path to optimisticViewed)
-            reviewSyncSession.markLocalMutation()
-            localSyncState = localSyncState.copy(viewedStates = optimisticStates)
-            onSyncStateUpdated(localSyncState)
+            val nextViewed = localSyncState.viewedStates[path] != FileViewedState.VIEWED
+            val change = beginFileViewedMutation(
+                currentState = localSyncState,
+                path = path,
+                nextViewed = nextViewed,
+                session = reviewSyncSession
+            )
+            localSyncState = change.optimisticState
+            publishLocalSyncState(localSyncState)
 
             if (nextViewed) {
-                val nextUnviewed = findNextUnviewedFileIndex(entries, optimisticStates, pagerState.currentPage)
+                val nextUnviewed = findNextUnviewedFileIndex(
+                    entries,
+                    change.optimisticState.viewedStates,
+                    pagerState.currentPage
+                )
                 if (nextUnviewed != null && nextUnviewed != pagerState.currentPage) {
                     scope.launch {
                         pagerState.animateScrollToPage(nextUnviewed)
                     }
-                } else if (countViewedFiles(entries, optimisticStates) == entries.size) {
+                } else if (countViewedFiles(entries, change.optimisticState.viewedStates) == entries.size) {
                     completionBannerDismissed = false
                 }
             }
 
+            viewedMutationsInFlight += 1
             scope.launch {
-                actionsSource.setFileViewed(
-                    pullRequestId = detail.id,
-                    path = path,
-                    viewed = nextViewed
-                ).onSuccess {
-                    // A Mark Viewed during a submit-review refresh supersedes that snapshot; re-run
-                    // a guarded refresh so newly published threads/pending changes are not lost.
-                    refreshSyncState(forceRefresh = true)
-                }.onFailure { err ->
-                    if ((localSyncState.viewedStates[path] ?: FileViewedState.UNVIEWED) == optimisticViewed) {
-                        localSyncState = localSyncState.copy(
-                            viewedStates = localSyncState.viewedStates + (path to previousViewed)
-                        )
-                        onSyncStateUpdated(localSyncState)
-                    }
-                    onMessage(strings.errorMessage(err, strings.reviewModeViewedError))
+                try {
+                    executeFileViewedMutation(
+                        pullRequestId = detail.id,
+                        change = change,
+                        currentState = { localSyncState },
+                        pendingLocalReplies = { pendingLocalReplies },
+                        applyState = { localSyncState = it },
+                        publishState = { publishLocalSyncState(it) },
+                        source = actionsSource,
+                        session = reviewSyncSession,
+                        coordinator = syncCoordinator,
+                        onViewedError = { err ->
+                            onMessage(strings.errorMessage(err, strings.reviewModeViewedError))
+                        },
+                        onSyncError = { err ->
+                            onMessage(strings.errorMessage(err, strings.reviewModeSyncError))
+                        }
+                    )
+                } finally {
+                    viewedMutationsInFlight = (viewedMutationsInFlight - 1).coerceAtLeast(0)
                 }
             }
         }
@@ -377,25 +424,28 @@ internal fun PullReviewModeScreen(
     fun submitReviewNow(event: ReviewEvent, summaryBody: String) {
         scope.launch {
             actionBusy = true
-            container.repository.submitPullReview(
-                owner = target.owner,
-                repo = target.repo,
-                number = target.number,
-                event = event,
-                body = summaryBody,
-                pendingReviewId = localSyncState.pendingReview?.id
-            ).onSuccess {
-                reviewSummaryBody = ""
-                showSubmitSheet = false
-                onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
-                refreshSyncState(forceRefresh = true)
-                // Detail refresh must not fetch review sync too: Review Mode owns the guarded
-                // refresh so a delayed parent response cannot overwrite optimistic thread state.
-                onReloadDetail(false)
-            }.onFailure { err ->
-                onMessage(strings.errorMessage(err, strings.issueReviewFailed))
+            try {
+                container.repository.submitPullReview(
+                    owner = target.owner,
+                    repo = target.repo,
+                    number = target.number,
+                    event = event,
+                    body = summaryBody,
+                    pendingReviewId = localSyncState.pendingReview?.id
+                ).onSuccess {
+                    reviewSummaryBody = ""
+                    showSubmitSheet = false
+                    onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
+                    refreshSyncState(forceRefresh = true)
+                    // Detail refresh must not fetch review sync too: Review Mode owns the guarded
+                    // refresh so a delayed parent response cannot overwrite optimistic thread state.
+                    onReloadDetail(false)
+                }.onFailure { err ->
+                    onMessage(strings.errorMessage(err, strings.issueReviewFailed))
+                }
+            } finally {
+                actionBusy = false
             }
-            actionBusy = false
         }
     }
 
@@ -421,7 +471,7 @@ internal fun PullReviewModeScreen(
                     } else {
                         localSyncState = outcome.resolveState(localSyncState)
                         pendingLocalReplies = outcome.pendingLocalReplies
-                        onSyncStateUpdated(localSyncState)
+                        publishLocalSyncState(localSyncState)
                         onMessage(
                             if (outcome.isResolved == true) strings.reviewModeThreadResolved
                             else strings.reviewModeThreadUnresolved
@@ -438,46 +488,34 @@ internal fun PullReviewModeScreen(
         }
     }
 
+    val replySubmitter = ThreadReplySubmissionController(
+        source = actionsSource,
+        session = reviewSyncSession,
+        canManageThreads = { canManageThreads },
+        isActionBusy = { actionBusy },
+        currentState = { localSyncState },
+        pendingLocalReplies = { pendingLocalReplies },
+        getReplyUi = { replyUi },
+        setReplyUi = { replyUi = it },
+        setActionBusy = { actionBusy = it },
+        errorMessage = { strings.errorMessage(it, strings.reviewModeReplyFailed) },
+        syncErrorMessage = { strings.errorMessage(it, strings.reviewModeSyncError) },
+        interruptedMessage = strings.reviewModeReplyFailed,
+        onPosted = { outcome ->
+            val nextState = outcome.resolveState(localSyncState)
+            localSyncState = nextState
+            pendingLocalReplies = outcome.pendingLocalReplies
+            publishLocalSyncState(nextState)
+        },
+        onPostedMessage = { onMessage(strings.reviewModeReplyPosted) },
+        onReplyError = { onMessage(it) },
+        onSyncError = { onMessage(it) }
+    )
+
     fun submitThreadReply(thread: PullReviewThread) {
-        if (threadActionBusyId != null || actionBusy) return
-        val submittingUi = replyUi.startSubmit(thread, canManageThreads) ?: return
-        replyUi = submittingUi
-        val submittingState = submittingUi.replyState
-        actionBusy = true
-        scope.launch {
-            try {
-                val outcome = executeClaimedThreadReply(
-                    thread = thread,
-                    submittingState = submittingState,
-                    currentState = { localSyncState },
-                    pendingLocalReplies = pendingLocalReplies,
-                    canManageThreads = canManageThreads,
-                    source = actionsSource,
-                    session = reviewSyncSession
-                )
-                if (outcome.posted) {
-                    localSyncState = outcome.resolveState(localSyncState)
-                    pendingLocalReplies = outcome.pendingLocalReplies
-                    onSyncStateUpdated(localSyncState)
-                    onMessage(strings.reviewModeReplyPosted)
-                }
-                val replyError = outcome.replyError
-                replyUi = replyUi.completeSubmit(outcome) { error ->
-                    strings.errorMessage(error, strings.reviewModeReplyFailed)
-                }
-                replyError?.let {
-                    onMessage(strings.errorMessage(it, strings.reviewModeReplyFailed))
-                }
-                outcome.refreshError?.let {
-                    onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
-                }
-            } finally {
-                if (replyUi.isSubmitting) {
-                    replyUi = replyUi.copy(busyThreadId = null, isSubmitting = false)
-                }
-                actionBusy = false
-            }
-        }
+        if (threadActionBusyId != null) return
+        val claim = replySubmitter.claim(thread) ?: return
+        scope.launch { replySubmitter.execute(thread, claim) }
     }
 
     val threadActions = ReviewThreadActions(
@@ -510,10 +548,17 @@ internal fun PullReviewModeScreen(
         canManageThreads = canManageThreads,
         currentFilename = currentFilename
     )
+    val canDismiss = reviewModeCanDismiss(
+        actionBusy = actionBusy,
+        resolvingThreadId = resolvingThreadId,
+        replyUi = replyUi,
+        pendingViewedMutations = viewedMutationsInFlight
+    )
     val backDecision = reviewModeBackDecision(
         hasBlockingOverlay = hasAnyOverlay,
         replyState = threadReplyState,
-        replyComposerVisible = replyComposerVisible
+        replyComposerVisible = replyComposerVisible,
+        dismissBlocked = !canDismiss
     )
 
     MaxxingPredictiveBackContainer(
@@ -521,7 +566,7 @@ internal fun PullReviewModeScreen(
         onBack = {
             when (backDecision.action) {
                 ReviewModeBackAction.CANCEL_REPLY -> replyUi = replyUi.cancel()
-                ReviewModeBackAction.DISMISS -> onDismiss()
+                ReviewModeBackAction.DISMISS -> if (canDismiss) onDismiss()
                 ReviewModeBackAction.NONE -> Unit
             }
         },
@@ -529,7 +574,7 @@ internal fun PullReviewModeScreen(
     ) {
         Surface(
             color = MaterialTheme.colorScheme.surface,
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier.fillMaxSize().imePadding()
         ) {
             Box(modifier = Modifier.fillMaxSize()) {
                 Column(modifier = Modifier.fillMaxSize()) {
@@ -542,9 +587,7 @@ internal fun PullReviewModeScreen(
                                     .padding(horizontal = 8.dp, vertical = 6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                IconButton(onClick = onDismiss) {
-                                    Icon(Lucide.X, contentDescription = strings.reviewModeCloseDesc)
-                                }
+                                ReviewModeCloseButton(enabled = canDismiss, onDismiss = onDismiss)
                                 Column(
                                     modifier = Modifier
                                         .weight(1f)
@@ -929,9 +972,11 @@ internal fun PullReviewModeScreen(
             if (isOwnPr) listOf(ReviewEvent.COMMENT) else ReviewEvent.entries
         }
         val effectiveEvent = if (reviewEvent in availableEvents) reviewEvent else ReviewEvent.COMMENT
-        val canSubmitReview = effectiveEvent == ReviewEvent.APPROVE ||
-            reviewSummaryBody.isNotBlank() ||
-            pendingComments.isNotEmpty()
+        val canSubmitReview = canSubmitPullReview(
+            event = effectiveEvent,
+            summaryBody = reviewSummaryBody,
+            pendingComments = pendingComments
+        )
 
         ModalBottomSheet(
             onDismissRequest = { if (!actionBusy) showSubmitSheet = false },
@@ -2129,10 +2174,30 @@ private fun ReviewThreadReplyComposer(
     val strings = appStrings()
     val reply = threadActions.replyState
     val replyBusy = threadActions.globalBusy || threadActions.busyThreadId != null
+    val density = LocalDensity.current
+    var composerSize by remember(thread.id) { mutableStateOf(IntSize.Zero) }
+    val bringIntoViewRequester = remember(thread.id) { BringIntoViewRequester() }
+    val imeBottom = WindowInsets.ime.getBottom(density)
+    val toolbarClearancePx = with(density) { 96.dp.toPx() }
+    LaunchedEffect(thread.id, reply.threadId, imeBottom > 0, composerSize) {
+        if (reply.threadId != null && composerSize.height > 0) {
+            bringIntoViewRequester.bringIntoView(
+                Rect(
+                    left = 0f,
+                    top = 0f,
+                    right = composerSize.width.toFloat(),
+                    bottom = composerSize.height + toolbarClearancePx
+                )
+            )
+        }
+    }
     Surface(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surfaceContainerLowest,
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .onSizeChanged { composerSize = it }
+            .bringIntoViewRequester(bringIntoViewRequester)
     ) {
         Column(
             modifier = Modifier.padding(10.dp),

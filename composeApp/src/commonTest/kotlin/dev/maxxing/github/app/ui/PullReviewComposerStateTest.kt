@@ -254,5 +254,35 @@ class PullReviewComposerStateTest {
         assertEquals(open.body, submitting.body)
         assertTrue(submitting.cancel().isSubmitting)
         assertEquals(submitting, submitting.cancel())
+
+        // While a mutation is in flight, back cannot dismiss Review Mode. A visible
+        // non-submitting composer still cancels itself first; a hidden one is consumed.
+        assertEquals(
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.NONE),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = ReviewThreadReplyState(),
+                replyComposerVisible = false,
+                dismissBlocked = true
+            )
+        )
+        assertEquals(
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.CANCEL_REPLY),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = open,
+                replyComposerVisible = true,
+                dismissBlocked = true
+            )
+        )
+        assertEquals(
+            ReviewModeBackDecision(enabled = true, action = ReviewModeBackAction.NONE),
+            reviewModeBackDecision(
+                hasBlockingOverlay = false,
+                replyState = open,
+                replyComposerVisible = false,
+                dismissBlocked = true
+            )
+        )
     }
 }

@@ -9,6 +9,7 @@ import dev.maxxing.github.model.PullFileChange
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
 import dev.maxxing.github.model.PullReviewThread
+import dev.maxxing.github.model.ReviewEvent
 
 enum class ReviewFileCategory {
     PRIMARY,
@@ -238,16 +239,6 @@ fun isPublishedActionableThread(thread: PullReviewThread): Boolean =
 fun actionablePublishedThreads(threads: List<PullReviewThread>): List<PullReviewThread> =
     threads.filter(::isPublishedActionableThread)
 
-data class ReviewThreadPartition(
-    val published: List<PullReviewThread>,
-    val pendingOnly: List<PullReviewThread>
-)
-
-fun partitionReviewThreads(threads: List<PullReviewThread>): ReviewThreadPartition {
-    val (published, pendingOnly) = threads.partition(::isPublishedActionableThread)
-    return ReviewThreadPartition(published = published, pendingOnly = pendingOnly)
-}
-
 enum class ReviewThreadResolutionAction {
     RESOLVE,
     UNRESOLVE
@@ -299,22 +290,22 @@ fun normalizeThreadReplyComment(
     subjectType = comment.subjectType.ifBlank { thread.subjectType }
 )
 
-fun appendThreadReply(
+private fun mirrorPendingReply(
     state: PullReviewSyncState,
-    thread: PullReviewThread,
     comment: PullReviewComment
-): PullReviewSyncState = appendThreadReplyComment(
-    state = state,
-    threadId = thread.id,
-    comment = normalizeThreadReplyComment(thread, comment)
-)
+): PullReviewSyncState {
+    if (!comment.isPending) return state
+    val pending = state.pendingReview ?: return state
+    if (comment.id.isNotBlank() && pending.comments.any { it.id == comment.id }) return state
+    return state.copy(pendingReview = pending.copy(comments = pending.comments + comment))
+}
 
 fun appendThreadReplyComment(
     state: PullReviewSyncState,
     threadId: String,
     comment: PullReviewComment
-): PullReviewSyncState = state.copy(
-    threads = state.threads.map { existing ->
+): PullReviewSyncState {
+    val updatedThreads = state.threads.map { existing ->
         if (existing.id != threadId) {
             existing
         } else if (comment.id.isNotBlank() && existing.comments.any { it.id == comment.id }) {
@@ -323,7 +314,20 @@ fun appendThreadReplyComment(
             existing.copy(comments = existing.comments + comment)
         }
     }
-)
+    return mirrorPendingReply(state.copy(threads = updatedThreads), comment)
+}
+
+/**
+ * Whether the submit-review action can run for the selected event. Pending drafts, including
+ * inline replies attached to the pending review, satisfy COMMENT event requirements.
+ */
+fun canSubmitPullReview(
+    event: ReviewEvent,
+    summaryBody: String,
+    pendingComments: List<PullReviewComment>
+): Boolean = event == ReviewEvent.APPROVE ||
+    summaryBody.isNotBlank() ||
+    pendingComments.isNotEmpty()
 
 fun applyThreadResolution(
     state: PullReviewSyncState,
@@ -334,16 +338,6 @@ fun applyThreadResolution(
         if (existing.id == threadId) existing.copy(isResolved = isResolved) else existing
     }
 )
-
-/**
- * Applies a sync refresh only when it belongs to the latest request and succeeded. A failed or
- * superseded refresh leaves optimistic/local state (such as a just-posted reply) intact.
- */
-fun mergeReviewSyncRefresh(
-    current: PullReviewSyncState,
-    isLatest: Boolean,
-    refreshed: PullReviewSyncState?
-): PullReviewSyncState = if (isLatest && refreshed != null) refreshed else current
 
 data class ReviewSyncMergeResult(
     val state: PullReviewSyncState,
@@ -384,6 +378,7 @@ fun mergeReviewSyncRefreshWithLocalReplies(
                     }
                 }
             )
+            missing.forEach { reply -> merged = mirrorPendingReply(merged, reply) }
             remaining[threadId] = missing
         }
     }

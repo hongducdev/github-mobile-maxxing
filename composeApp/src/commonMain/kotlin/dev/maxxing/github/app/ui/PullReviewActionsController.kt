@@ -269,7 +269,7 @@ internal suspend fun executeClaimedThreadReply(
         pendingLocalReplies = refresh.pendingLocalReplies,
         threadId = thread.id,
         comment = comment,
-        refreshedState = if (refresh.wasLatest) refresh.state else null,
+        refreshedState = if (refresh.wasLatest && refresh.error == null) refresh.state else null,
         refreshWasLatest = refresh.wasLatest,
         refreshError = refresh.error
     )
@@ -371,7 +371,7 @@ internal suspend fun executeThreadResolution(
         resolutionAction = action,
         isResolved = resolution.isResolved,
         refreshWasLatest = refresh.wasLatest,
-        refreshedState = if (refresh.wasLatest) refresh.state else null,
+        refreshedState = if (refresh.wasLatest && refresh.error == null) refresh.state else null,
         refreshError = refresh.error
     )
 }
@@ -452,6 +452,20 @@ internal data class ThreadReplyUiState(
             outcome.replyState.failSubmit(errorMessage(replyError))
         } else {
             outcome.replyState
+        }
+        return copy(
+            replyState = nextReplyState,
+            busyThreadId = null,
+            isSubmitting = false
+        )
+    }
+
+    /** Clears busy/submitting state while keeping the draft for retry after an interrupted submit. */
+    fun failSubmission(message: String): ThreadReplyUiState {
+        val nextReplyState = if (replyState.threadId != null) {
+            replyState.failSubmit(message)
+        } else {
+            replyState
         }
         return copy(
             replyState = nextReplyState,

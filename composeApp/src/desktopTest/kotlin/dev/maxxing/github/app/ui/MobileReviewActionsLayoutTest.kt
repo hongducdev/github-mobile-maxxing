@@ -34,6 +34,7 @@ class MobileReviewActionsLayoutTest {
         val texts: List<String>,
         val descriptions: List<String>,
         val disabledTexts: List<String>,
+        val disabledDescriptions: List<String>,
         val progressIndicators: Int,
         val textBounds: Map<String, Rect>,
         val descriptionBounds: Map<String, Rect>
@@ -59,6 +60,7 @@ class MobileReviewActionsLayoutTest {
             val texts = mutableListOf<String>()
             val descriptions = mutableListOf<String>()
             val disabledTexts = mutableListOf<String>()
+            val disabledDescriptions = mutableListOf<String>()
             var progressIndicators = 0
             val bounds = linkedMapOf<String, Rect>()
             val descriptionBounds = linkedMapOf<String, Rect>()
@@ -75,6 +77,7 @@ class MobileReviewActionsLayoutTest {
                 }
                 node.config.getOrNull(SemanticsProperties.ContentDescription)?.let { list ->
                     descriptions += list
+                    if (disabled) disabledDescriptions += list
                     list.forEach { descriptionBounds.putIfAbsent(it, node.boundsInRoot) }
                 }
                 node.children.forEach { walk(it) }
@@ -84,6 +87,7 @@ class MobileReviewActionsLayoutTest {
                 texts = texts,
                 descriptions = descriptions,
                 disabledTexts = disabledTexts,
+                disabledDescriptions = disabledDescriptions,
                 progressIndicators = progressIndicators,
                 textBounds = bounds,
                 descriptionBounds = descriptionBounds
@@ -142,6 +146,29 @@ class MobileReviewActionsLayoutTest {
         viewerCanUnresolve = canUnresolve,
         comments = comments
     )
+
+    @Test
+    fun reviewModeCloseButtonDisabledWhileBusyAndEnabledAfter() {
+        val busy = renderScene(height = 120) {
+            ReviewModeCloseButton(enabled = false, onDismiss = {})
+        }
+        assertTrue(
+            busy.disabledDescriptions.any { it == "Exit review mode" },
+            "Close button must be disabled while a review mutation is in flight: ${busy.disabledDescriptions}"
+        )
+
+        val idle = renderScene(height = 120) {
+            ReviewModeCloseButton(enabled = true, onDismiss = {})
+        }
+        assertTrue(
+            idle.descriptions.any { it == "Exit review mode" },
+            "Close button must remain present after busy clears"
+        )
+        assertFalse(
+            idle.disabledDescriptions.any { it == "Exit review mode" },
+            "Close button must be enabled after busy clears: ${idle.disabledDescriptions}"
+        )
+    }
 
     @Test
     fun detailHeaderShowsEditChipOnlyWhenViewerCanUpdateAndGraphQlEnabled() {

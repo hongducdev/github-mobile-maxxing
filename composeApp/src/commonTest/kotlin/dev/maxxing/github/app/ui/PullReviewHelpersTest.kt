@@ -10,6 +10,7 @@ import dev.maxxing.github.model.PullFileChange
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
 import dev.maxxing.github.model.PullReviewThread
+import dev.maxxing.github.model.ReviewEvent
 import dev.maxxing.github.model.UserSummary
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -237,10 +238,6 @@ class PullReviewHelpersTest {
             listOf("t-published", "t-mixed", "t-file"),
             actionablePublishedThreads(all).map { it.id }
         )
-
-        val partition = partitionReviewThreads(all)
-        assertEquals(listOf("t-published", "t-mixed", "t-file"), partition.published.map { it.id })
-        assertEquals(listOf("t-pending", ""), partition.pendingOnly.map { it.id })
     }
 
     @Test
@@ -314,7 +311,8 @@ class PullReviewHelpersTest {
             viewerCanDelete = true
         )
 
-        val updated = appendThreadReply(state, thread, rawReply)
+        val normalized = normalizeThreadReplyComment(thread, rawReply)
+        val updated = appendThreadReplyComment(state, thread.id, normalized)
         val updatedThread = updated.threads.first { it.id == "PRRT_1" }
         assertEquals(listOf("c1", "c2"), updatedThread.comments.map { it.id })
         val appended = updatedThread.comments.last()
@@ -332,13 +330,45 @@ class PullReviewHelpersTest {
         assertEquals(otherThread, updated.threads.first { it.id == "PRRT_2" })
 
         // Duplicate ids from a retried append are ignored.
-        assertEquals(updated, appendThreadReply(updated, thread, rawReply))
+        assertEquals(updated, appendThreadReplyComment(updated, thread.id, normalized))
+    }
 
-        // A failed or stale refresh must keep the locally appended reply.
-        assertEquals(updated, mergeReviewSyncRefresh(updated, isLatest = true, refreshed = null))
-        assertEquals(updated, mergeReviewSyncRefresh(updated, isLatest = false, refreshed = state))
-        val refreshed = state.copy(threads = state.threads.map { if (it.id == "PRRT_1") it.copy(isResolved = true) else it })
-        assertEquals(refreshed, mergeReviewSyncRefresh(updated, isLatest = true, refreshed = refreshed))
+    @Test
+    fun pendingReplyMirrorsIntoPendingReviewAndEnablesCommentReviewSubmit() {
+        val thread = reviewThread("PRRT_1", listOf(reviewComment("c1")), canReply = true)
+        val pendingReview = PendingPullReview(id = "PRR_pending", comments = emptyList())
+        val state = PullReviewSyncState(pendingReview = pendingReview, threads = listOf(thread))
+        val rawPendingReply = reviewComment("c2", body = "Pending reply", isPending = true)
+
+        assertFalse(
+            canSubmitPullReview(ReviewEvent.COMMENT, summaryBody = "", pendingComments = state.pendingReview?.comments.orEmpty())
+        )
+
+        val normalized = normalizeThreadReplyComment(thread, rawPendingReply)
+        val updated = appendThreadReplyComment(state, thread.id, normalized)
+        val mirrored = updated.pendingReview?.comments.orEmpty()
+        assertEquals(listOf("c2"), mirrored.map { it.id })
+        assertEquals("Pending reply", mirrored.single().body)
+        assertTrue(mirrored.single().isPending)
+        assertTrue(canSubmitPullReview(ReviewEvent.COMMENT, summaryBody = "", pendingComments = mirrored))
+
+        // Duplicate pending reply append does not duplicate the pending-review entry.
+        assertEquals(updated, appendThreadReplyComment(updated, thread.id, normalized))
+
+        // A published reply is not mirrored into pending review drafts.
+        val publishedState = PullReviewSyncState(pendingReview = pendingReview, threads = listOf(thread))
+        val published = appendThreadReplyComment(
+            publishedState,
+            thread.id,
+            reviewComment("c3", body = "Published", isPending = false)
+        )
+        assertTrue(published.pendingReview?.comments.orEmpty().isEmpty())
+
+        // Without a pending review (e.g. reply attached to published review) no draft is invented.
+        val noPendingState = PullReviewSyncState(threads = listOf(thread))
+        val unattached = appendThreadReplyComment(noPendingState, thread.id, normalized)
+        assertNull(unattached.pendingReview)
+        assertEquals(listOf("c1", "c2"), unattached.threads.single().comments.map { it.id })
     }
 
     @Test
@@ -359,12 +389,16 @@ class PullReviewHelpersTest {
             canReply = true
         )
         val newReply = reviewComment("new-21", body = "Just posted", isPending = true)
-        val optimistic = PullReviewSyncState(threads = listOf(thread.copy(comments = thread.comments + newReply)))
+        val pendingReview = PendingPullReview(id = "PRR_pending", comments = emptyList())
+        val optimistic = PullReviewSyncState(
+            pendingReview = pendingReview.copy(comments = listOf(newReply)),
+            threads = listOf(thread.copy(comments = thread.comments + newReply))
+        )
         val localReplies = mapOf("PRRT_1" to listOf(newReply))
 
         // Snapshot still only contains the previous 20 comments (reply missing).
         val merged = mergeReviewSyncRefreshWithLocalReplies(
-            refreshed = PullReviewSyncState(threads = listOf(thread)),
+            refreshed = PullReviewSyncState(pendingReview = pendingReview, threads = listOf(thread)),
             pendingLocalReplies = localReplies
         )
         val mergedThread = merged.state.threads.single()
@@ -372,6 +406,7 @@ class PullReviewHelpersTest {
         assertEquals("new-21", mergedThread.comments.last().id)
         assertTrue(mergedThread.comments.last().isPending)
         assertEquals(listOf("new-21"), merged.pendingLocalReplies["PRRT_1"]?.map { it.id })
+        assertEquals(listOf("new-21"), merged.state.pendingReview?.comments?.map { it.id })
 
         // A later snapshot that includes the reply clears the local retention entry.
         val confirmed = mergeReviewSyncRefreshWithLocalReplies(

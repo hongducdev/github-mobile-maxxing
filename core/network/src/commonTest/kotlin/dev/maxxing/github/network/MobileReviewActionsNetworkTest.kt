@@ -1029,55 +1029,6 @@ class MobileReviewActionsNetworkTest {
         val releaseFirst = CompletableDeferred<Unit>()
         var syncRequests = 0
 
-        fun syncResponse(commentBody: String): String = """
-            {
-              "data": {
-                "repository": {
-                  "pullRequest": {
-                    "files": {
-                      "pageInfo": { "hasNextPage": false, "endCursor": null },
-                      "nodes": [{ "path": "src/A.kt", "viewerViewedState": "UNVIEWED" }]
-                    },
-                    "reviews": { "nodes": [] },
-                    "reviewThreads": {
-                      "nodes": [{
-                        "id": "PRRT_1",
-                        "path": "src/A.kt",
-                        "line": 12,
-                        "originalLine": 12,
-                        "startLine": null,
-                        "diffSide": "RIGHT",
-                        "subjectType": "LINE",
-                        "isResolved": false,
-                        "isOutdated": false,
-                        "viewerCanReply": true,
-                        "viewerCanResolve": true,
-                        "viewerCanUnresolve": true,
-                        "comments": {
-                          "nodes": [{
-                            "id": "PRC_1",
-                            "path": "src/A.kt",
-                            "line": 12,
-                            "originalLine": 12,
-                            "startLine": null,
-                            "subjectType": "LINE",
-                            "body": "$commentBody",
-                            "createdAt": "2026-12-19T00:00:00Z",
-                            "state": "SUBMITTED",
-                            "viewerCanUpdate": false,
-                            "viewerCanDelete": false,
-                            "author": { "login": "alice", "avatarUrl": "", "url": "" },
-                            "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
-                          }]
-                        }
-                      }]
-                    }
-                  }
-                }
-              }
-            }
-        """.trimIndent()
-
         val engine = MockEngine { request ->
             assertEquals("/graphql", request.url.encodedPath)
             val raw = (request.body as? TextContent)?.text.orEmpty()
@@ -1093,7 +1044,7 @@ class MobileReviewActionsNetworkTest {
                     }
                     val body = if (requestNumber == 1) "stale-comment" else "fresh-comment"
                     respond(
-                        content = syncResponse(body),
+                        content = reviewSyncTestResponse(body),
                         status = HttpStatusCode.OK,
                         headers = headersOf(HttpHeaders.ContentType, "application/json")
                     )
@@ -1152,4 +1103,89 @@ class MobileReviewActionsNetworkTest {
             "Older in-flight fetch must not overwrite the cache after invalidation"
         )
     }
+
+    @Test
+    fun inFlightSyncFetchCannotRepopulateCacheAfterClearMemoryCaches() = runTest {
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        val engine = MockEngine { request ->
+            assertEquals("/graphql", request.url.encodedPath)
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            check(query.contains("reviewThreads")) { "Unexpected query: $query" }
+            if (!firstStarted.isCompleted) {
+                firstStarted.complete(Unit)
+                releaseFirst.await()
+            } else {
+                error("Only one gated fetch expected")
+            }
+            respond(
+                content = reviewSyncTestResponse("stale-after-clear"),
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "application/json")
+            )
+        }
+        val repo = createRepository(engine)
+
+        val olderFetch = async { repo.getPullReviewSyncState("octo", "app", 74, forceRefresh = true) }
+        firstStarted.await()
+        repo.clearMemoryCaches()
+        releaseFirst.complete(Unit)
+        val result = olderFetch.await().getOrThrow()
+        assertEquals("stale-after-clear", result.threads.single().comments.single().body)
+        assertNull(
+            repo.peekPullReviewSyncState("octo", "app", 74),
+            "Stale in-flight fetch must not repopulate sync cache after clearMemoryCaches"
+        )
+    }
 }
+
+private fun reviewSyncTestResponse(commentBody: String): String = """
+    {
+      "data": {
+        "repository": {
+          "pullRequest": {
+            "files": {
+              "pageInfo": { "hasNextPage": false, "endCursor": null },
+              "nodes": [{ "path": "src/A.kt", "viewerViewedState": "UNVIEWED" }]
+            },
+            "reviews": { "nodes": [] },
+            "reviewThreads": {
+              "nodes": [{
+                "id": "PRRT_1",
+                "path": "src/A.kt",
+                "line": 12,
+                "originalLine": 12,
+                "startLine": null,
+                "diffSide": "RIGHT",
+                "subjectType": "LINE",
+                "isResolved": false,
+                "isOutdated": false,
+                "viewerCanReply": true,
+                "viewerCanResolve": true,
+                "viewerCanUnresolve": true,
+                "comments": {
+                  "nodes": [{
+                    "id": "PRC_1",
+                    "path": "src/A.kt",
+                    "line": 12,
+                    "originalLine": 12,
+                    "startLine": null,
+                    "subjectType": "LINE",
+                    "body": "$commentBody",
+                    "createdAt": "2026-12-19T00:00:00Z",
+                    "state": "SUBMITTED",
+                    "viewerCanUpdate": false,
+                    "viewerCanDelete": false,
+                    "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                    "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                  }]
+                }
+              }]
+            }
+          }
+        }
+      }
+    }
+""".trimIndent()

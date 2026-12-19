@@ -92,7 +92,7 @@ private data class CacheEntry<V>(
     val isStale: Boolean = false
 )
 
-private class LruMemoryCache<K, V>(
+internal class LruMemoryCache<K, V>(
     private val ttl: Duration,
     private val maxEntries: Int = 64
 ) {
@@ -180,6 +180,11 @@ private class LruMemoryCache<K, V>(
 
     suspend fun invalidate(key: K) {
         mutex.withLock {
+            if (key !in keyEpochs && keyEpochs.size >= maxEntries) {
+                // Bound map growth while keeping stale in-flight puts rejected via clearEpoch.
+                clearEpoch += 1L
+                keyEpochs.clear()
+            }
             keyEpochs[key] = (keyEpochs[key] ?: 0L) + 1L
             if (key in snapshot) {
                 val next = LinkedHashMap(snapshot)
