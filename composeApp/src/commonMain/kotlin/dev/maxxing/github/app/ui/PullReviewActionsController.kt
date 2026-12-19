@@ -16,6 +16,11 @@ internal interface PullReviewActionsSource {
     suspend fun reply(threadId: String, body: String): Result<PullReviewComment>
     suspend fun resolve(threadId: String): Result<PullReviewThreadResolution>
     suspend fun unresolve(threadId: String): Result<PullReviewThreadResolution>
+    suspend fun setFileViewed(
+        pullRequestId: String,
+        path: String,
+        viewed: Boolean
+    ): Result<Unit>
 }
 
 internal class RepositoryPullReviewActionsSource(
@@ -33,6 +38,19 @@ internal class RepositoryPullReviewActionsSource(
 
     override suspend fun unresolve(threadId: String): Result<PullReviewThreadResolution> =
         repository.unresolvePullReviewThread(target.owner, target.repo, target.number, threadId)
+
+    override suspend fun setFileViewed(
+        pullRequestId: String,
+        path: String,
+        viewed: Boolean
+    ): Result<Unit> = repository.setPullFileViewed(
+        owner = target.owner,
+        repo = target.repo,
+        number = target.number,
+        pullRequestId = pullRequestId,
+        path = path,
+        viewed = viewed
+    )
 }
 
 /**
@@ -112,60 +130,127 @@ internal suspend fun refreshReviewSyncState(
     )
 }
 
-internal data class ThreadReplyOutcome(
-    val replyState: ReviewThreadReplyState,
-    val pendingLocalReplies: Map<String, List<PullReviewComment>>,
-    val syncState: PullReviewSyncState,
-    val posted: Boolean,
-    val replyError: Throwable? = null,
-    val refreshError: Throwable? = null
-)
+/**
+ * Tracks in-flight review-sync refreshes for the top-bar indicator. Each request decrements its
+ * own count in `finally`, so a superseded completion cannot leave the progress indicator stuck
+ * and cannot clear a newer request's indicator either.
+ */
+internal class ReviewSyncRefreshCoordinator(
+    private val session: ReviewSyncSession,
+    private val source: PullReviewActionsSource,
+    private val onActiveRequestsChanged: (Int) -> Unit = {}
+) {
+    var activeRequests: Int = 0
+        private set
+
+    val isBusy: Boolean get() = activeRequests > 0
+
+    suspend fun run(
+        currentState: () -> PullReviewSyncState,
+        pendingLocalReplies: () -> Map<String, List<PullReviewComment>>,
+        forceRefresh: Boolean
+    ): ReviewSyncRefreshOutcome {
+        activeRequests += 1
+        onActiveRequestsChanged(activeRequests)
+        return try {
+            refreshReviewSyncState(
+                session = session,
+                currentState = currentState(),
+                pendingLocalReplies = pendingLocalReplies(),
+                source = source,
+                forceRefresh = forceRefresh
+            )
+        } finally {
+            activeRequests -= 1
+            onActiveRequestsChanged(activeRequests)
+        }
+    }
+}
 
 /**
- * Posts a reply through [source], appends it optimistically (preserving its pending state), records
- * it so a truncated/stale refresh cannot drop it, then runs a guarded sync refresh.
+ * Synchronously validates and claims an inline reply submission. The screen calls this before
+ * launching the network coroutine so `isSubmitting` and busy indicators are visible immediately.
+ * Returns null for revoked permissions, blank bodies, or an already-submitting duplicate.
  */
-internal suspend fun executeThreadReply(
+internal fun claimThreadReplySubmit(
     thread: PullReviewThread,
     replyState: ReviewThreadReplyState,
-    currentState: PullReviewSyncState,
+    canManageThreads: Boolean
+): ReviewThreadReplyState? {
+    if (!reviewThreadActionPermissions(thread, canManageThreads).canReply) return null
+    if (replyState.threadId != thread.id) return null
+    if (!replyState.canSubmit) return null
+    if (replyState.body.isBlank()) return null
+    return replyState.beginSubmit()
+}
+
+internal data class ThreadReplyOutcome(
+    val replyState: ReviewThreadReplyState,
+    val posted: Boolean,
+    val pendingLocalReplies: Map<String, List<PullReviewComment>>,
+    val threadId: String? = null,
+    val comment: PullReviewComment? = null,
+    val refreshedState: PullReviewSyncState? = null,
+    val refreshWasLatest: Boolean = false,
+    val replyError: Throwable? = null,
+    val refreshError: Throwable? = null
+) {
+    /**
+     * Resolves the state to apply against the caller's *live* state. A latest guarded refresh
+     * replaces state (and already re-attached pending replies); a superseded or failed refresh
+     * merges only the mutation delta so concurrent local changes (e.g. Mark Viewed) are preserved.
+     */
+    fun resolveState(live: PullReviewSyncState): PullReviewSyncState {
+        if (!posted || threadId == null || comment == null) return live
+        val refreshed = refreshedState
+        if (refreshWasLatest && refreshed != null) return refreshed
+        return appendThreadReplyComment(live, threadId, comment)
+    }
+}
+
+/**
+ * Executes an already-claimed reply submission. The caller must pass the submitting state
+ * returned by [claimThreadReplySubmit]; permission and thread existence are re-checked against
+ * the live state before calling the network.
+ */
+internal suspend fun executeClaimedThreadReply(
+    thread: PullReviewThread,
+    submittingState: ReviewThreadReplyState,
+    currentState: () -> PullReviewSyncState,
     pendingLocalReplies: Map<String, List<PullReviewComment>>,
     canManageThreads: Boolean,
     source: PullReviewActionsSource,
     session: ReviewSyncSession
 ): ThreadReplyOutcome {
-    val canReply = reviewThreadActionPermissions(thread, canManageThreads).canReply
-    if (replyState.threadId != thread.id || !canReply || !replyState.canSubmit) {
+    val liveBefore = currentState()
+    val liveThread = liveBefore.threads.firstOrNull { it.id == thread.id }
+    val body = submittingState.body.trim()
+    if (
+        !submittingState.isSubmitting ||
+        submittingState.threadId != thread.id ||
+        liveThread == null ||
+        !reviewThreadActionPermissions(liveThread, canManageThreads).canReply ||
+        body.isBlank()
+    ) {
         return ThreadReplyOutcome(
-            replyState = replyState,
-            pendingLocalReplies = pendingLocalReplies,
-            syncState = currentState,
-            posted = false
+            replyState = ReviewThreadReplyState(),
+            posted = false,
+            pendingLocalReplies = pendingLocalReplies
         )
     }
-    val body = replyState.body.trim()
-    if (body.isBlank()) {
-        return ThreadReplyOutcome(
-            replyState = replyState,
-            pendingLocalReplies = pendingLocalReplies,
-            syncState = currentState,
-            posted = false
-        )
-    }
-    val submitting = replyState.beginSubmit()
     val result = source.reply(thread.id, body)
     if (result.isFailure) {
         return ThreadReplyOutcome(
-            replyState = submitting,
-            pendingLocalReplies = pendingLocalReplies,
-            syncState = currentState,
+            replyState = submittingState,
             posted = false,
+            pendingLocalReplies = pendingLocalReplies,
             replyError = result.exceptionOrNull()
         )
     }
-    val comment = normalizeThreadReplyComment(thread, result.getOrThrow())
-    val optimistic = appendThreadReply(currentState, thread, comment)
-    val updatedLocalReplies = if (comment.id.isNotBlank()) {
+    val comment = normalizeThreadReplyComment(liveThread, result.getOrThrow())
+    // Read live state again: a concurrent local mutation during the mutation call must survive.
+    val optimistic = appendThreadReplyComment(currentState(), thread.id, comment)
+    val updatedPending = if (comment.id.isNotBlank()) {
         pendingLocalReplies + (thread.id to (pendingLocalReplies[thread.id].orEmpty() + comment))
     } else {
         pendingLocalReplies
@@ -174,66 +259,104 @@ internal suspend fun executeThreadReply(
     val refresh = refreshReviewSyncState(
         session = session,
         currentState = optimistic,
-        pendingLocalReplies = updatedLocalReplies,
+        pendingLocalReplies = updatedPending,
         source = source,
         forceRefresh = true
     )
     return ThreadReplyOutcome(
-        replyState = submitting.succeedSubmit(),
-        pendingLocalReplies = refresh.pendingLocalReplies,
-        syncState = refresh.state,
+        replyState = submittingState.succeedSubmit(),
         posted = true,
+        pendingLocalReplies = refresh.pendingLocalReplies,
+        threadId = thread.id,
+        comment = comment,
+        refreshedState = if (refresh.wasLatest) refresh.state else null,
+        refreshWasLatest = refresh.wasLatest,
         refreshError = refresh.error
     )
 }
 
+/**
+ * Convenience entry point that claims the submit and executes it in one call. An already
+ * submitting state is rejected as a duplicate without calling the source.
+ */
+internal suspend fun executeThreadReply(
+    thread: PullReviewThread,
+    replyState: ReviewThreadReplyState,
+    currentState: () -> PullReviewSyncState,
+    pendingLocalReplies: Map<String, List<PullReviewComment>>,
+    canManageThreads: Boolean,
+    source: PullReviewActionsSource,
+    session: ReviewSyncSession
+): ThreadReplyOutcome {
+    val claimed = claimThreadReplySubmit(thread, replyState, canManageThreads)
+        ?: return ThreadReplyOutcome(
+            replyState = replyState,
+            posted = false,
+            pendingLocalReplies = pendingLocalReplies
+        )
+    return executeClaimedThreadReply(
+        thread = thread,
+        submittingState = claimed,
+        currentState = currentState,
+        pendingLocalReplies = pendingLocalReplies,
+        canManageThreads = canManageThreads,
+        source = source,
+        session = session
+    )
+}
+
 internal data class ThreadResolutionOutcome(
-    val syncState: PullReviewSyncState,
     val pendingLocalReplies: Map<String, List<PullReviewComment>>,
+    val threadId: String? = null,
     val resolutionAction: ReviewThreadResolutionAction? = null,
     val isResolved: Boolean? = null,
     val error: Throwable? = null,
+    val refreshWasLatest: Boolean = false,
+    val refreshedState: PullReviewSyncState? = null,
     val refreshError: Throwable? = null
 ) {
     val started: Boolean get() = resolutionAction != null
+
+    fun resolveState(live: PullReviewSyncState): PullReviewSyncState {
+        if (isResolved == null || threadId == null) return live
+        val refreshed = refreshedState
+        if (refreshWasLatest && refreshed != null) return refreshed
+        return applyThreadResolution(live, threadId, isResolved)
+    }
 }
 
 /**
- * Re-checks resolve/unresolve permission, runs the mutation, applies optimistic resolution state,
- * then refreshes through the shared guarded session.
+ * Re-reads the thread by id from live state, re-checks resolve/unresolve permission, runs the
+ * mutation, applies optimistic resolution state, then refreshes through the shared guarded
+ * session. A failed mutation or a superseded/failed refresh never rolls back newer local state.
  */
 internal suspend fun executeThreadResolution(
-    thread: PullReviewThread,
-    currentState: PullReviewSyncState,
+    threadId: String,
+    currentState: () -> PullReviewSyncState,
     pendingLocalReplies: Map<String, List<PullReviewComment>>,
     canManageThreads: Boolean,
     source: PullReviewActionsSource,
     session: ReviewSyncSession
 ): ThreadResolutionOutcome {
+    val thread = currentState().threads.firstOrNull { it.id == threadId }
+        ?: return ThreadResolutionOutcome(pendingLocalReplies = pendingLocalReplies)
     val action = reviewThreadActionPermissions(thread, canManageThreads).resolutionAction
-        ?: return ThreadResolutionOutcome(
-            syncState = currentState,
-            pendingLocalReplies = pendingLocalReplies
-        )
+        ?: return ThreadResolutionOutcome(pendingLocalReplies = pendingLocalReplies)
     val result = if (action == ReviewThreadResolutionAction.RESOLVE) {
-        source.resolve(thread.id)
+        source.resolve(threadId)
     } else {
-        source.unresolve(thread.id)
+        source.unresolve(threadId)
     }
     if (result.isFailure) {
         return ThreadResolutionOutcome(
-            syncState = currentState,
             pendingLocalReplies = pendingLocalReplies,
+            threadId = threadId,
             resolutionAction = action,
             error = result.exceptionOrNull()
         )
     }
     val resolution = result.getOrThrow()
-    val optimistic = currentState.copy(
-        threads = currentState.threads.map { existing ->
-            if (existing.id == thread.id) existing.copy(isResolved = resolution.isResolved) else existing
-        }
-    )
+    val optimistic = applyThreadResolution(currentState(), threadId, resolution.isResolved)
     session.markLocalMutation()
     val refresh = refreshReviewSyncState(
         session = session,
@@ -243,10 +366,12 @@ internal suspend fun executeThreadResolution(
         forceRefresh = true
     )
     return ThreadResolutionOutcome(
-        syncState = refresh.state,
         pendingLocalReplies = refresh.pendingLocalReplies,
+        threadId = threadId,
         resolutionAction = action,
         isResolved = resolution.isResolved,
+        refreshWasLatest = refresh.wasLatest,
+        refreshedState = if (refresh.wasLatest) refresh.state else null,
         refreshError = refresh.error
     )
 }
@@ -284,5 +409,71 @@ internal fun reconcileThreadReplyState(
         replyState
     } else {
         replyState.cancel()
+    }
+}
+
+/**
+ * Screen-level inline reply state holder. Combines the draft with the thread busy state so the
+ * synchronous `beginSubmit` transition, cancellation, page-switch reconciliation and failure
+ * recovery can be exercised as one state machine.
+ */
+internal data class ThreadReplyUiState(
+    val replyState: ReviewThreadReplyState = ReviewThreadReplyState(),
+    val busyThreadId: String? = null,
+    val isSubmitting: Boolean = false
+) {
+    val canInteract: Boolean get() = !isSubmitting && busyThreadId == null
+
+    fun open(threadId: String): ThreadReplyUiState =
+        if (!canInteract) this else copy(replyState = replyState.open(threadId))
+
+    fun updateBody(value: String): ThreadReplyUiState =
+        if (!canInteract) this else copy(replyState = replyState.updateBody(value))
+
+    fun cancel(): ThreadReplyUiState =
+        if (!canInteract) this else copy(replyState = replyState.cancel())
+
+    fun startSubmit(thread: PullReviewThread, canManageThreads: Boolean): ThreadReplyUiState? {
+        if (!canInteract) return null
+        val claimed = claimThreadReplySubmit(thread, replyState, canManageThreads) ?: return null
+        return copy(
+            replyState = claimed,
+            busyThreadId = thread.id,
+            isSubmitting = true
+        )
+    }
+
+    fun completeSubmit(
+        outcome: ThreadReplyOutcome,
+        errorMessage: (Throwable) -> String
+    ): ThreadReplyUiState {
+        val replyError = outcome.replyError
+        val nextReplyState = if (replyError != null) {
+            outcome.replyState.failSubmit(errorMessage(replyError))
+        } else {
+            outcome.replyState
+        }
+        return copy(
+            replyState = nextReplyState,
+            busyThreadId = null,
+            isSubmitting = false
+        )
+    }
+
+    fun reconcile(
+        syncState: PullReviewSyncState,
+        canManageThreads: Boolean,
+        currentFilename: String?
+    ): ThreadReplyUiState = if (isSubmitting) {
+        this
+    } else {
+        copy(
+            replyState = reconcileThreadReplyState(
+                replyState = replyState,
+                syncState = syncState,
+                canManageThreads = canManageThreads,
+                currentFilename = currentFilename
+            )
+        )
     }
 }

@@ -303,20 +303,37 @@ fun appendThreadReply(
     state: PullReviewSyncState,
     thread: PullReviewThread,
     comment: PullReviewComment
-): PullReviewSyncState {
-    val normalized = normalizeThreadReplyComment(thread, comment)
-    return state.copy(
-        threads = state.threads.map { existing ->
-            if (existing.id != thread.id) {
-                existing
-            } else if (normalized.id.isNotBlank() && existing.comments.any { it.id == normalized.id }) {
-                existing
-            } else {
-                existing.copy(comments = existing.comments + normalized)
-            }
+): PullReviewSyncState = appendThreadReplyComment(
+    state = state,
+    threadId = thread.id,
+    comment = normalizeThreadReplyComment(thread, comment)
+)
+
+fun appendThreadReplyComment(
+    state: PullReviewSyncState,
+    threadId: String,
+    comment: PullReviewComment
+): PullReviewSyncState = state.copy(
+    threads = state.threads.map { existing ->
+        if (existing.id != threadId) {
+            existing
+        } else if (comment.id.isNotBlank() && existing.comments.any { it.id == comment.id }) {
+            existing
+        } else {
+            existing.copy(comments = existing.comments + comment)
         }
-    )
-}
+    }
+)
+
+fun applyThreadResolution(
+    state: PullReviewSyncState,
+    threadId: String,
+    isResolved: Boolean
+): PullReviewSyncState = state.copy(
+    threads = state.threads.map { existing ->
+        if (existing.id == threadId) existing.copy(isResolved = isResolved) else existing
+    }
+)
 
 /**
  * Applies a sync refresh only when it belongs to the latest request and succeeded. A failed or

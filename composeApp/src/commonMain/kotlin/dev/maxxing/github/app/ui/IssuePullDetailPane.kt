@@ -1767,6 +1767,11 @@ private fun IssuePullDetailPaneContent(
                 if (editContentState.isSubmitting || attachmentController.isUploading) {
                     return@MaxxingFullScreenEditorScaffold
                 }
+                if (!editContentItem.viewerCanUpdate ||
+                    !container.repository.activeCapabilities().supportsGraphQl
+                ) {
+                    return@MaxxingFullScreenEditorScaffold
+                }
                 val nextState = editContentState.beginSubmit()
                     ?: return@MaxxingFullScreenEditorScaffold
                 editContentState = nextState

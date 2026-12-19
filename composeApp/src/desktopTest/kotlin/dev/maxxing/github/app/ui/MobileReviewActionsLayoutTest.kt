@@ -34,6 +34,7 @@ class MobileReviewActionsLayoutTest {
         val texts: List<String>,
         val descriptions: List<String>,
         val disabledTexts: List<String>,
+        val progressIndicators: Int,
         val textBounds: Map<String, Rect>,
         val descriptionBounds: Map<String, Rect>
     )
@@ -58,10 +59,14 @@ class MobileReviewActionsLayoutTest {
             val texts = mutableListOf<String>()
             val descriptions = mutableListOf<String>()
             val disabledTexts = mutableListOf<String>()
+            var progressIndicators = 0
             val bounds = linkedMapOf<String, Rect>()
             val descriptionBounds = linkedMapOf<String, Rect>()
             fun walk(node: SemanticsNode) {
                 val disabled = node.config.getOrNull(SemanticsProperties.Disabled) != null
+                if (node.config.getOrNull(SemanticsProperties.ProgressBarRangeInfo) != null) {
+                    progressIndicators += 1
+                }
                 node.config.getOrNull(SemanticsProperties.Text)?.let { list ->
                     val joined = list.joinToString("") { it.text }
                     texts += joined
@@ -75,7 +80,14 @@ class MobileReviewActionsLayoutTest {
                 node.children.forEach { walk(it) }
             }
             scene.semanticsOwners.forEach { walk(it.rootSemanticsNode) }
-            return RenderedSemantics(texts, descriptions, disabledTexts, bounds, descriptionBounds)
+            return RenderedSemantics(
+                texts = texts,
+                descriptions = descriptions,
+                disabledTexts = disabledTexts,
+                progressIndicators = progressIndicators,
+                textBounds = bounds,
+                descriptionBounds = descriptionBounds
+            )
         } finally {
             scene.close()
         }
@@ -379,13 +391,46 @@ class MobileReviewActionsLayoutTest {
         assertTrue(withError.texts.any { it == "Reply to thread" })
         assertTrue(withError.texts.any { it == "Network error" })
 
+        val busyNotSubmitting = renderScene(height = 1100) {
+            Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                ReviewInlineCommentBlock(
+                    comments = listOf(firstComment, secondComment),
+                    threads = listOf(firstThread, secondThread),
+                    threadActions = ReviewThreadActions(
+                        enabled = true,
+                        busyThreadId = "PRRT_1",
+                        replyState = openReply
+                    ),
+                    onEditPending = {},
+                    onDeletePending = {}
+                )
+            }
+        }
+        assertTrue(busyNotSubmitting.texts.any { it == "Reply to thread" })
+        assertTrue(
+            busyNotSubmitting.disabledTexts.any { it == "Cancel" },
+            "busyThreadId must disable Cancel even if isSubmitting is false: ${busyNotSubmitting.disabledTexts}"
+        )
+        assertTrue(
+            busyNotSubmitting.disabledTexts.any { it == "Post" },
+            "busyThreadId must disable Post even if isSubmitting is false: ${busyNotSubmitting.disabledTexts}"
+        )
+        assertTrue(
+            busyNotSubmitting.disabledTexts.any { it == "Reply" },
+            "busyThreadId must disable the sibling Reply action: ${busyNotSubmitting.disabledTexts}"
+        )
+
         val submitting = openReply.beginSubmit()
         val submittingUi = renderScene(height = 700) {
             Box(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
                 ReviewInlineCommentBlock(
                     comments = listOf(firstComment),
                     threads = listOf(firstThread),
-                    threadActions = ReviewThreadActions(enabled = true, replyState = submitting),
+                    threadActions = ReviewThreadActions(
+                        enabled = true,
+                        busyThreadId = "PRRT_1",
+                        replyState = submitting
+                    ),
                     onEditPending = {},
                     onDeletePending = {}
                 )
@@ -399,6 +444,10 @@ class MobileReviewActionsLayoutTest {
         assertTrue(
             submittingUi.disabledTexts.any { it == "Post" },
             "Post must be disabled while submitting: ${submittingUi.disabledTexts}"
+        )
+        assertTrue(
+            submittingUi.progressIndicators > 0,
+            "Submit spinner must render while isSubmitting with busyThreadId set"
         )
 
         val revokedThread = thread("PRRT_1", listOf(firstComment), canReply = false)

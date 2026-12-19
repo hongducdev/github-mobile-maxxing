@@ -18,6 +18,8 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
@@ -1019,5 +1021,135 @@ class MobileReviewActionsNetworkTest {
         assertTrue(pendingByReview.isPending, "PENDING pullRequestReview state must mark the reply pending")
         val published = gql.addPullRequestReviewThreadReply("PRRT_1", "Reply body")
         assertFalse(published.isPending, "Submitted comment on a published review must stay non-pending")
+    }
+
+    @Test
+    fun olderInFlightSyncFetchCannotOverwriteFreshCacheAfterMutationInvalidation() = runTest {
+        val firstStarted = CompletableDeferred<Unit>()
+        val releaseFirst = CompletableDeferred<Unit>()
+        var syncRequests = 0
+
+        fun syncResponse(commentBody: String): String = """
+            {
+              "data": {
+                "repository": {
+                  "pullRequest": {
+                    "files": {
+                      "pageInfo": { "hasNextPage": false, "endCursor": null },
+                      "nodes": [{ "path": "src/A.kt", "viewerViewedState": "UNVIEWED" }]
+                    },
+                    "reviews": { "nodes": [] },
+                    "reviewThreads": {
+                      "nodes": [{
+                        "id": "PRRT_1",
+                        "path": "src/A.kt",
+                        "line": 12,
+                        "originalLine": 12,
+                        "startLine": null,
+                        "diffSide": "RIGHT",
+                        "subjectType": "LINE",
+                        "isResolved": false,
+                        "isOutdated": false,
+                        "viewerCanReply": true,
+                        "viewerCanResolve": true,
+                        "viewerCanUnresolve": true,
+                        "comments": {
+                          "nodes": [{
+                            "id": "PRC_1",
+                            "path": "src/A.kt",
+                            "line": 12,
+                            "originalLine": 12,
+                            "startLine": null,
+                            "subjectType": "LINE",
+                            "body": "$commentBody",
+                            "createdAt": "2026-12-19T00:00:00Z",
+                            "state": "SUBMITTED",
+                            "viewerCanUpdate": false,
+                            "viewerCanDelete": false,
+                            "author": { "login": "alice", "avatarUrl": "", "url": "" },
+                            "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                          }]
+                        }
+                      }]
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val engine = MockEngine { request ->
+            assertEquals("/graphql", request.url.encodedPath)
+            val raw = (request.body as? TextContent)?.text.orEmpty()
+            val req = json.parseToJsonElement(raw).jsonObject
+            val query = req["query"]?.jsonPrimitive?.content.orEmpty()
+            when {
+                query.contains("reviewThreads") -> {
+                    syncRequests++
+                    val requestNumber = syncRequests
+                    if (requestNumber == 1) {
+                        firstStarted.complete(Unit)
+                        releaseFirst.await()
+                    }
+                    val body = if (requestNumber == 1) "stale-comment" else "fresh-comment"
+                    respond(
+                        content = syncResponse(body),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+
+                query.contains("addPullRequestReviewThreadReply") -> respond(
+                    content = """
+                        {
+                          "data": {
+                            "addPullRequestReviewThreadReply": {
+                              "comment": {
+                                "id": "PRC_2",
+                                "path": "src/A.kt",
+                                "line": 12,
+                                "originalLine": 12,
+                                "startLine": null,
+                                "subjectType": "LINE",
+                                "body": "Reply body",
+                                "createdAt": "2026-12-19T00:01:00Z",
+                                "state": "SUBMITTED",
+                                "viewerCanUpdate": false,
+                                "viewerCanDelete": false,
+                                "author": { "login": "reviewer", "avatarUrl": "", "url": "" },
+                                "pullRequestReview": { "id": "PRR_done", "state": "COMMENTED" }
+                              }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+
+                else -> error("Unexpected query: $query")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val olderFetch = async { repo.getPullReviewSyncState("octo", "app", 74, forceRefresh = true) }
+        firstStarted.await()
+        assertTrue(repo.replyToPullReviewThread("octo", "app", 74, "PRRT_1", "Reply body").isSuccess)
+
+        val fresh = repo.getPullReviewSyncState("octo", "app", 74, forceRefresh = true).getOrThrow()
+        assertEquals("fresh-comment", fresh.threads.single().comments.single().body)
+        assertEquals(
+            "fresh-comment",
+            repo.peekPullReviewSyncState("octo", "app", 74)?.threads?.single()?.comments?.single()?.body
+        )
+
+        releaseFirst.complete(Unit)
+        val staleResult = olderFetch.await().getOrThrow()
+        assertEquals("stale-comment", staleResult.threads.single().comments.single().body)
+        assertEquals(
+            "fresh-comment",
+            repo.peekPullReviewSyncState("octo", "app", 74)?.threads?.single()?.comments?.single()?.body,
+            "Older in-flight fetch must not overwrite the cache after invalidation"
+        )
     }
 }

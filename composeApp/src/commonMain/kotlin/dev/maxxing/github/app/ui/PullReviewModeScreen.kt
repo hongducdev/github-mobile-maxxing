@@ -193,7 +193,7 @@ internal fun PullReviewModeScreen(
     }
 
     var wrapLines by remember { mutableStateOf(true) }
-    var syncBusy by remember { mutableStateOf(false) }
+    var activeSyncRequests by remember { mutableStateOf(0) }
     var actionBusy by remember { mutableStateOf(false) }
     val manuallyExpandedCollapsed = remember(target) { mutableStateMapOf<String, Boolean>() }
 
@@ -203,13 +203,18 @@ internal fun PullReviewModeScreen(
     var completionBannerDismissed by remember { mutableStateOf(false) }
 
     var composerState by remember { mutableStateOf(ReviewCommentComposerState()) }
-    var threadReplyState by remember { mutableStateOf(ReviewThreadReplyState()) }
-    var threadActionBusyId by remember { mutableStateOf<String?>(null) }
+    var replyUi by remember { mutableStateOf(ThreadReplyUiState()) }
     var resolvingThreadId by remember { mutableStateOf<String?>(null) }
     val actionsSource = remember(container, target.owner, target.repo, target.number) {
         RepositoryPullReviewActionsSource(container.repository, target)
     }
     val canManageThreads = container.repository.activeCapabilities().supportsGraphQl
+    val syncCoordinator = remember(actionsSource, reviewSyncSession) {
+        ReviewSyncRefreshCoordinator(reviewSyncSession, actionsSource) { activeSyncRequests = it }
+    }
+    val threadReplyState = replyUi.replyState
+    val threadActionBusyId = replyUi.busyThreadId ?: resolvingThreadId
+    val syncBusy = activeSyncRequests > 0
 
     var reviewEvent by remember { mutableStateOf(ReviewEvent.APPROVE) }
     var reviewSummaryBody by remember { mutableStateOf("") }
@@ -225,16 +230,12 @@ internal fun PullReviewModeScreen(
     }
 
     suspend fun refreshSyncStateNow(forceRefresh: Boolean) {
-        syncBusy = true
-        val outcome = refreshReviewSyncState(
-            session = reviewSyncSession,
-            currentState = localSyncState,
-            pendingLocalReplies = pendingLocalReplies,
-            source = actionsSource,
+        val outcome = syncCoordinator.run(
+            currentState = { localSyncState },
+            pendingLocalReplies = { pendingLocalReplies },
             forceRefresh = forceRefresh
         )
         if (!outcome.wasLatest) return
-        syncBusy = false
         localSyncState = outcome.state
         pendingLocalReplies = outcome.pendingLocalReplies
         val error = outcome.error
@@ -256,16 +257,16 @@ internal fun PullReviewModeScreen(
     val currentEntry = entries.getOrNull(pagerState.currentPage)
     val currentFilename = currentEntry?.file?.filename
     LaunchedEffect(
-        threadReplyState.threadId,
-        threadReplyState.isSubmitting,
+        replyUi.replyState.threadId,
+        replyUi.isSubmitting,
+        replyUi.busyThreadId,
         currentFilename,
         localSyncState.threads,
         canManageThreads
     ) {
         // Switching files (or losing reply permission) discards a non-submitting draft so an
         // invisible composer can never swallow system back or be silently replaced later.
-        threadReplyState = reconcileThreadReplyState(
-            replyState = threadReplyState,
+        replyUi = replyUi.reconcile(
             syncState = localSyncState,
             canManageThreads = canManageThreads,
             currentFilename = currentFilename
@@ -295,10 +296,9 @@ internal fun PullReviewModeScreen(
             val path = entry.file.filename
             val currentlyViewed = localSyncState.viewedStates[path] == FileViewedState.VIEWED
             val nextViewed = !currentlyViewed
-            val previousStates = localSyncState.viewedStates
-            val optimisticStates = previousStates.toMutableMap().apply {
-                put(path, if (nextViewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED)
-            }
+            val previousViewed = localSyncState.viewedStates[path] ?: FileViewedState.UNVIEWED
+            val optimisticViewed = if (nextViewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED
+            val optimisticStates = localSyncState.viewedStates + (path to optimisticViewed)
             reviewSyncSession.markLocalMutation()
             localSyncState = localSyncState.copy(viewedStates = optimisticStates)
             onSyncStateUpdated(localSyncState)
@@ -315,16 +315,21 @@ internal fun PullReviewModeScreen(
             }
 
             scope.launch {
-                container.repository.setPullFileViewed(
-                    owner = target.owner,
-                    repo = target.repo,
-                    number = target.number,
+                actionsSource.setFileViewed(
                     pullRequestId = detail.id,
                     path = path,
                     viewed = nextViewed
-                ).onFailure { err ->
-                    localSyncState = localSyncState.copy(viewedStates = previousStates)
-                    onSyncStateUpdated(localSyncState)
+                ).onSuccess {
+                    // A Mark Viewed during a submit-review refresh supersedes that snapshot; re-run
+                    // a guarded refresh so newly published threads/pending changes are not lost.
+                    refreshSyncState(forceRefresh = true)
+                }.onFailure { err ->
+                    if ((localSyncState.viewedStates[path] ?: FileViewedState.UNVIEWED) == optimisticViewed) {
+                        localSyncState = localSyncState.copy(
+                            viewedStates = localSyncState.viewedStates + (path to previousViewed)
+                        )
+                        onSyncStateUpdated(localSyncState)
+                    }
                     onMessage(strings.errorMessage(err, strings.reviewModeViewedError))
                 }
             }
@@ -395,73 +400,83 @@ internal fun PullReviewModeScreen(
     }
 
     fun toggleThreadResolved(thread: PullReviewThread) {
-        if (threadActionBusyId != null || actionBusy || threadReplyState.isSubmitting) return
+        if (threadActionBusyId != null || actionBusy || replyUi.isSubmitting) return
         if (reviewThreadActionPermissions(thread, canManageThreads).resolutionAction == null) return
-        threadActionBusyId = thread.id
         resolvingThreadId = thread.id
+        actionBusy = true
         scope.launch {
-            val outcome = executeThreadResolution(
-                thread = thread,
-                currentState = localSyncState,
-                pendingLocalReplies = pendingLocalReplies,
-                canManageThreads = canManageThreads,
-                source = actionsSource,
-                session = reviewSyncSession
-            )
-            localSyncState = outcome.syncState
-            pendingLocalReplies = outcome.pendingLocalReplies
-            if (outcome.started) {
-                val error = outcome.error
-                if (error != null) {
-                    onMessage(strings.errorMessage(error, strings.reviewModeThreadUpdateFailed))
-                } else {
-                    onSyncStateUpdated(outcome.syncState)
-                    onMessage(
-                        if (outcome.isResolved == true) strings.reviewModeThreadResolved
-                        else strings.reviewModeThreadUnresolved
-                    )
-                    outcome.refreshError?.let {
-                        onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
+            try {
+                val outcome = executeThreadResolution(
+                    threadId = thread.id,
+                    currentState = { localSyncState },
+                    pendingLocalReplies = pendingLocalReplies,
+                    canManageThreads = canManageThreads,
+                    source = actionsSource,
+                    session = reviewSyncSession
+                )
+                if (outcome.started) {
+                    val error = outcome.error
+                    if (error != null) {
+                        onMessage(strings.errorMessage(error, strings.reviewModeThreadUpdateFailed))
+                    } else {
+                        localSyncState = outcome.resolveState(localSyncState)
+                        pendingLocalReplies = outcome.pendingLocalReplies
+                        onSyncStateUpdated(localSyncState)
+                        onMessage(
+                            if (outcome.isResolved == true) strings.reviewModeThreadResolved
+                            else strings.reviewModeThreadUnresolved
+                        )
+                        outcome.refreshError?.let {
+                            onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
+                        }
                     }
                 }
+            } finally {
+                resolvingThreadId = null
+                actionBusy = false
             }
-            resolvingThreadId = null
-            threadActionBusyId = null
         }
     }
 
     fun submitThreadReply(thread: PullReviewThread) {
-        if (threadActionBusyId != null || actionBusy || !threadReplyState.canSubmit) return
-        if (!reviewThreadActionPermissions(thread, canManageThreads).canReply) return
-        val initialReplyState = threadReplyState
-        threadActionBusyId = thread.id
+        if (threadActionBusyId != null || actionBusy) return
+        val submittingUi = replyUi.startSubmit(thread, canManageThreads) ?: return
+        replyUi = submittingUi
+        val submittingState = submittingUi.replyState
+        actionBusy = true
         scope.launch {
-            val outcome = executeThreadReply(
-                thread = thread,
-                replyState = initialReplyState,
-                currentState = localSyncState,
-                pendingLocalReplies = pendingLocalReplies,
-                canManageThreads = canManageThreads,
-                source = actionsSource,
-                session = reviewSyncSession
-            )
-            localSyncState = outcome.syncState
-            pendingLocalReplies = outcome.pendingLocalReplies
-            val replyError = outcome.replyError
-            threadReplyState = replyError?.let {
-                outcome.replyState.failSubmit(strings.errorMessage(it, strings.reviewModeReplyFailed))
-            } ?: outcome.replyState
-            if (outcome.posted) {
-                onSyncStateUpdated(outcome.syncState)
-                onMessage(strings.reviewModeReplyPosted)
+            try {
+                val outcome = executeClaimedThreadReply(
+                    thread = thread,
+                    submittingState = submittingState,
+                    currentState = { localSyncState },
+                    pendingLocalReplies = pendingLocalReplies,
+                    canManageThreads = canManageThreads,
+                    source = actionsSource,
+                    session = reviewSyncSession
+                )
+                if (outcome.posted) {
+                    localSyncState = outcome.resolveState(localSyncState)
+                    pendingLocalReplies = outcome.pendingLocalReplies
+                    onSyncStateUpdated(localSyncState)
+                    onMessage(strings.reviewModeReplyPosted)
+                }
+                val replyError = outcome.replyError
+                replyUi = replyUi.completeSubmit(outcome) { error ->
+                    strings.errorMessage(error, strings.reviewModeReplyFailed)
+                }
+                replyError?.let {
+                    onMessage(strings.errorMessage(it, strings.reviewModeReplyFailed))
+                }
+                outcome.refreshError?.let {
+                    onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
+                }
+            } finally {
+                if (replyUi.isSubmitting) {
+                    replyUi = replyUi.copy(busyThreadId = null, isSubmitting = false)
+                }
+                actionBusy = false
             }
-            replyError?.let {
-                onMessage(strings.errorMessage(it, strings.reviewModeReplyFailed))
-            }
-            outcome.refreshError?.let {
-                onMessage(strings.errorMessage(it, strings.reviewModeSyncError))
-            }
-            threadActionBusyId = null
         }
     }
 
@@ -475,14 +490,14 @@ internal fun PullReviewModeScreen(
             if (threadActionBusyId == null && !actionBusy &&
                 reviewThreadActionPermissions(thread, canManageThreads).canReply
             ) {
-                threadReplyState = threadReplyState.open(thread.id)
+                replyUi = replyUi.open(thread.id)
             }
         },
         onReplyBodyChange = { body ->
-            threadReplyState = threadReplyState.updateBody(body)
+            replyUi = replyUi.updateBody(body)
         },
         onCancelReply = {
-            threadReplyState = threadReplyState.cancel()
+            replyUi = replyUi.cancel()
         },
         onSubmitReply = { thread -> submitThreadReply(thread) },
         onToggleResolved = { thread -> toggleThreadResolved(thread) }
@@ -505,7 +520,7 @@ internal fun PullReviewModeScreen(
         enabled = backDecision.enabled,
         onBack = {
             when (backDecision.action) {
-                ReviewModeBackAction.CANCEL_REPLY -> threadReplyState = threadReplyState.cancel()
+                ReviewModeBackAction.CANCEL_REPLY -> replyUi = replyUi.cancel()
                 ReviewModeBackAction.DISMISS -> onDismiss()
                 ReviewModeBackAction.NONE -> Unit
             }

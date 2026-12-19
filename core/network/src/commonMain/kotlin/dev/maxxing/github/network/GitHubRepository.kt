@@ -100,6 +100,10 @@ private class LruMemoryCache<K, V>(
 
     @Volatile
     private var snapshot: Map<K, CacheEntry<V>> = emptyMap()
+    private var clearEpoch: Long = 0L
+    private val keyEpochs = HashMap<K, Long>()
+
+    data class Version(val clearEpoch: Long, val keyEpoch: Long)
 
     fun peek(key: K): V? = snapshot[key]?.value
 
@@ -122,20 +126,41 @@ private class LruMemoryCache<K, V>(
         return if (entry.recordedAt.elapsedNow() < ttl) entry.value else null
     }
 
-    suspend fun put(key: K, value: V, isStale: Boolean = false) {
-        mutex.withLock {
-            val next = LinkedHashMap<K, CacheEntry<V>>(snapshot.size + 1)
-            for ((k, v) in snapshot) {
-                if (k != key) next[k] = v
-            }
-            next[key] = CacheEntry(value, isStale = isStale)
-            while (next.size > maxEntries) {
-                val eldest = next.keys.firstOrNull() ?: break
-                next.remove(eldest)
-            }
-            snapshot = next
-        }
+    suspend fun version(key: K): Version = mutex.withLock {
+        Version(clearEpoch, keyEpochs[key] ?: 0L)
     }
+
+    private fun putLocked(key: K, value: V, isStale: Boolean) {
+        val next = LinkedHashMap<K, CacheEntry<V>>(snapshot.size + 1)
+        for ((k, v) in snapshot) {
+            if (k != key) next[k] = v
+        }
+        next[key] = CacheEntry(value, isStale = isStale)
+        while (next.size > maxEntries) {
+            val eldest = next.keys.firstOrNull() ?: break
+            next.remove(eldest)
+        }
+        snapshot = next
+    }
+
+    suspend fun put(key: K, value: V, isStale: Boolean = false) {
+        mutex.withLock { putLocked(key, value, isStale) }
+    }
+
+    /**
+     * Stores [value] only when no invalidation touched this key (or cleared the cache) since
+     * [expected] was captured. Prevents an older in-flight fetch from poisoning the cache after a
+     * mutation refreshed and cached newer data.
+     */
+    suspend fun putIfVersion(key: K, value: V, expected: Version, isStale: Boolean = false): Boolean =
+        mutex.withLock {
+            if (expected.clearEpoch != clearEpoch || expected.keyEpoch != (keyEpochs[key] ?: 0L)) {
+                false
+            } else {
+                putLocked(key, value, isStale)
+                true
+            }
+        }
 
     suspend fun putStaleIfAbsent(key: K, value: V) {
         mutex.withLock {
@@ -155,6 +180,7 @@ private class LruMemoryCache<K, V>(
 
     suspend fun invalidate(key: K) {
         mutex.withLock {
+            keyEpochs[key] = (keyEpochs[key] ?: 0L) + 1L
             if (key in snapshot) {
                 val next = LinkedHashMap(snapshot)
                 next.remove(key)
@@ -165,6 +191,9 @@ private class LruMemoryCache<K, V>(
 
     suspend fun invalidateWhere(predicate: (K) -> Boolean) {
         mutex.withLock {
+            // A selective invalidation cannot enumerate in-flight keys that are not cached yet;
+            // bump the clear epoch so any older fetch skips caching instead of poisoning the cache.
+            clearEpoch += 1L
             if (snapshot.keys.any(predicate)) {
                 val next = LinkedHashMap<K, CacheEntry<V>>()
                 for ((k, v) in snapshot) {
@@ -177,6 +206,8 @@ private class LruMemoryCache<K, V>(
 
     suspend fun clear() {
         mutex.withLock {
+            clearEpoch += 1L
+            keyEpochs.clear()
             snapshot = emptyMap()
         }
     }
@@ -451,9 +482,13 @@ class GitHubRepository(
         }
         val fetchBlock: suspend () -> Result<V> = {
             val generation = cacheGeneration
+            val version = cache.version(cacheKey)
             runCatchingCancellable { loader() }.onSuccess { value ->
-                if (generation == cacheGeneration && shouldCache(value)) {
-                    cache.put(cacheKey, value)
+                if (
+                    generation == cacheGeneration &&
+                    shouldCache(value) &&
+                    cache.putIfVersion(cacheKey, value, version)
+                ) {
                     onCached(value)
                 }
             }
@@ -1023,6 +1058,9 @@ class GitHubRepository(
         }
         val key = issuePullKey(owner, repo, number)
         val cached = pullReviewSyncCache.peek(key)
+        // Bump the cache version before storing the optimistic viewed state so an older in-flight
+        // sync fetch cannot overwrite it with a pre-mutation snapshot.
+        pullReviewSyncCache.invalidate(key)
         if (cached != null) {
             val updatedStates = cached.viewedStates.toMutableMap().apply {
                 put(path, if (viewed) FileViewedState.VIEWED else FileViewedState.UNVIEWED)
