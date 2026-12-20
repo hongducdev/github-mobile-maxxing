@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -239,6 +240,30 @@ internal fun filterRepoSummaries(
 
 internal fun shouldShowLocalRepoFilter(isLocalFilterActive: Boolean, query: String): Boolean =
     isLocalFilterActive || query.isNotEmpty()
+
+internal enum class RepoLocalFilterEmptyMode {
+    NONE,
+    LOADING_MORE_STARRED,
+    NO_MATCHES
+}
+
+internal fun repoLocalFilterEmptyMode(
+    pageTab: RepoListTab,
+    isPageActive: Boolean,
+    filterActive: Boolean,
+    hasLoadedRepos: Boolean,
+    filteredReposEmpty: Boolean,
+    hasMoreStarred: Boolean
+): RepoLocalFilterEmptyMode {
+    if (pageTab == RepoListTab.SEARCH || !filterActive || !hasLoadedRepos || !filteredReposEmpty) {
+        return RepoLocalFilterEmptyMode.NONE
+    }
+    return if (pageTab == RepoListTab.STARRED && isPageActive && hasMoreStarred) {
+        RepoLocalFilterEmptyMode.LOADING_MORE_STARRED
+    } else {
+        RepoLocalFilterEmptyMode.NO_MATCHES
+    }
+}
 
 internal data class RepoListSearchAffordanceResult(
     val activeTab: RepoListTab,
@@ -532,6 +557,7 @@ private fun RepoListPane(
     var isLoading by remember { mutableStateOf(repos.isEmpty()) }
     var isRefreshing by remember { mutableStateOf(false) }
     var isLoadingMoreStarred by remember { mutableStateOf(false) }
+    var starredLoadGeneration by remember { mutableStateOf(0) }
     var hasMoreStarred by remember { mutableStateOf(container.repository.hasMoreStarredRepositories()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var requestSeq by remember { mutableStateOf(0) }
@@ -719,6 +745,28 @@ private fun RepoListPane(
                         .onFailure { errorMsg = strings.errorMessage(it, strings.userSearchFailed); isLoading = false; isRefreshing = false }
                 }
             }
+        }
+    }
+
+    suspend fun loadNextStarredPage() {
+        if (isLoadingMoreStarred || !hasMoreStarred) return
+        isLoadingMoreStarred = true
+        var completed = false
+        try {
+            container.repository.loadMoreStarredRepositories()
+                .onSuccess { updated ->
+                    if (activeTab == RepoListTab.STARRED) {
+                        repos = updated
+                    }
+                    hasMoreStarred = container.repository.hasMoreStarredRepositories()
+                }
+                .onFailure {
+                    hasMoreStarred = false
+                }
+            completed = true
+        } finally {
+            isLoadingMoreStarred = false
+            if (completed) starredLoadGeneration++
         }
     }
 
@@ -1004,7 +1052,7 @@ private fun RepoListPane(
         PullToRefreshBox(
             isRefreshing = isRefreshing && hasCurrentItems,
             onRefresh = { loadRepos(forceRefresh = true) },
-            modifier = Modifier.fillMaxSize().nestedScroll(headerNestedScroll)
+            modifier = Modifier.fillMaxSize().imePadding().nestedScroll(headerNestedScroll)
         ) {
             val repoListTabBody: @Composable (RepoListTab) -> Unit = { pageTab ->
                 val isPageActive = pageTab == activeTab
@@ -1033,7 +1081,15 @@ private fun RepoListPane(
                     if (pageTab == RepoListTab.SEARCH) pageRepos else filterRepoSummaries(pageRepos, pageFilterQuery)
                 }
                 val pageFilterActive = pageTab != RepoListTab.SEARCH && pageFilterQuery.isNotBlank()
-                val pageFilterNoMatches = pageFilterActive && pageRepos.isNotEmpty() && pageFilteredRepos.isEmpty()
+                val pageFilterEmptyMode = repoLocalFilterEmptyMode(
+                    pageTab = pageTab,
+                    isPageActive = isPageActive,
+                    filterActive = pageFilterActive,
+                    hasLoadedRepos = pageRepos.isNotEmpty(),
+                    filteredReposEmpty = pageFilteredRepos.isEmpty(),
+                    hasMoreStarred = hasMoreStarred
+                )
+                val pageFilterNoMatches = pageFilterEmptyMode == RepoLocalFilterEmptyMode.NO_MATCHES
                 val pageIssueHits = when {
                     isPageActive -> issueHits
                     pageTab == RepoListTab.SEARCH && submittedSearchQuery.isNotBlank() && searchKind == GlobalSearchKind.ISSUES_PRS ->
@@ -1107,6 +1163,22 @@ private fun RepoListPane(
                             onAction = { loadRepos(forceRefresh = true) },
                             iconTint = MaterialTheme.colorScheme.error
                         )
+                    }
+
+                    pageFilterEmptyMode == RepoLocalFilterEmptyMode.LOADING_MORE_STARRED -> {
+                        LaunchedEffect(pageRepos.size, hasMoreStarred, starredLoadGeneration) {
+                            if (!isLoadingMoreStarred && hasMoreStarred) {
+                                loadNextStarredPage()
+                            }
+                        }
+                        Box(
+                            Modifier
+                                .fillMaxSize()
+                                .padding(bottom = if (expressiveUiEnabled) MaxxingDockBottomInset else 0.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            MaxxingLoadingState(message = strings.loadingResults)
+                        }
                     }
 
                     pageFilterNoMatches -> {
@@ -1230,27 +1302,11 @@ private fun RepoListPane(
                             ) { repo ->
                                 RepoSummaryCard(repo = repo, onClick = { onSelectRepo(repo) })
                             }
-                            if (
-                                isPageActive &&
-                                pageTab == RepoListTab.STARRED &&
-                                hasMoreStarred &&
-                                (!pageFilterActive || pageFilteredRepos.isNotEmpty())
-                            ) {
+                            if (isPageActive && pageTab == RepoListTab.STARRED && hasMoreStarred) {
                                 item(key = "starred_load_more", contentType = "load_more") {
-                                    LaunchedEffect(pageRepos.size, hasMoreStarred) {
+                                    LaunchedEffect(pageRepos.size, hasMoreStarred, starredLoadGeneration) {
                                         if (!isLoadingMoreStarred && hasMoreStarred) {
-                                            isLoadingMoreStarred = true
-                                            container.repository.loadMoreStarredRepositories()
-                                                .onSuccess { updated ->
-                                                    if (activeTab == RepoListTab.STARRED) {
-                                                        repos = updated
-                                                    }
-                                                    hasMoreStarred = container.repository.hasMoreStarredRepositories()
-                                                }
-                                                .onFailure {
-                                                    hasMoreStarred = false
-                                                }
-                                            isLoadingMoreStarred = false
+                                            loadNextStarredPage()
                                         }
                                     }
                                     Box(

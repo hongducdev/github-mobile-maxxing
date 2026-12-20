@@ -107,4 +107,105 @@ class RepoLocalFilterTest {
         assertFalse(result.clearLocalFilter)
         assertTrue(result.expandHeader)
     }
+
+    @Test
+    fun starredFilteredEmptyStateLoadsMorePagesBeforeReportingNoMatches() {
+        assertEquals(
+            RepoLocalFilterEmptyMode.LOADING_MORE_STARRED,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            )
+        )
+        assertEquals(
+            RepoLocalFilterEmptyMode.NO_MATCHES,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = false
+            )
+        )
+        assertEquals(
+            RepoLocalFilterEmptyMode.NO_MATCHES,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = false,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            ),
+            "an inactive pager page must not trigger background pagination"
+        )
+    }
+
+    @Test
+    fun filteredEmptyStateIgnoresPaginationWhenMatchesOrFilterInactive() {
+        assertEquals(
+            RepoLocalFilterEmptyMode.NONE,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = false,
+                hasMoreStarred = true
+            )
+        )
+        assertEquals(
+            RepoLocalFilterEmptyMode.NONE,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = false,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            )
+        )
+        assertEquals(
+            RepoLocalFilterEmptyMode.NONE,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.STARRED,
+                isPageActive = true,
+                filterActive = false,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            )
+        )
+    }
+
+    @Test
+    fun mineAndExploreFilteredEmptyStatesNeverTriggerStarredPagination() {
+        assertEquals(
+            RepoLocalFilterEmptyMode.NO_MATCHES,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.MINE,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            )
+        )
+        assertEquals(
+            RepoLocalFilterEmptyMode.NONE,
+            repoLocalFilterEmptyMode(
+                pageTab = RepoListTab.SEARCH,
+                isPageActive = true,
+                filterActive = true,
+                hasLoadedRepos = true,
+                filteredReposEmpty = true,
+                hasMoreStarred = true
+            )
+        )
+    }
 }
