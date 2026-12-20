@@ -1,5 +1,7 @@
 package dev.maxxing.github.app.ui
 
+import kotlinx.coroutines.CancellationException
+
 /**
  * Whether the quick-edit title/body action should be exposed for an issue or pull request.
  * The GraphQL update mutations are GitHub-only.
@@ -45,5 +47,45 @@ internal data class IssuePullContentEditState(
     fun failSubmit(message: String): IssuePullContentEditState {
         if (!isSubmitting) return this
         return copy(isSubmitting = false, errorMessage = message)
+    }
+
+    /** Clears an interrupted submission while preserving the edited title/body for retry. */
+    fun cancelSubmit(): IssuePullContentEditState {
+        if (!isSubmitting) return this
+        return copy(isSubmitting = false)
+    }
+}
+
+/**
+ * Runs a quick-edit title/body save and owns its submitting lifecycle. Cancellation or exceptions
+ * thrown outside [Result] still clear [IssuePullContentEditState.isSubmitting] in `finally`.
+ */
+internal suspend fun executeIssuePullContentEditSave(
+    currentState: () -> IssuePullContentEditState,
+    applyState: (IssuePullContentEditState) -> Unit,
+    update: suspend () -> Result<Unit>,
+    failedMessage: String,
+    errorMessage: (Throwable, String) -> String,
+    onMessage: (String) -> Unit,
+    onUpdated: () -> Unit
+) {
+    fun fail(err: Throwable) {
+        val message = errorMessage(err, failedMessage)
+        applyState(currentState().failSubmit(message))
+        onMessage(message)
+    }
+    try {
+        update()
+            .onSuccess {
+                applyState(IssuePullContentEditState())
+                onUpdated()
+            }
+            .onFailure { fail(it) }
+    } catch (err: CancellationException) {
+        throw err
+    } catch (err: Throwable) {
+        fail(err)
+    } finally {
+        applyState(currentState().cancelSubmit())
     }
 }

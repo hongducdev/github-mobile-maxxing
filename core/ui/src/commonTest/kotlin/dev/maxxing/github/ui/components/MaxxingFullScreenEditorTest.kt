@@ -40,12 +40,20 @@ class MaxxingFullScreenEditorTest {
     }
 
     @Test
-    fun editorHeaderUsesCompactPreviewOnlyOnNarrowPhones() {
-        assertTrue(editorHeaderUsesCompactPreview(360.dp))
-        assertTrue(editorHeaderUsesCompactPreview(399.dp))
-        assertTrue(editorHeaderUsesCompactPreview(411.dp))
-        assertTrue(editorHeaderUsesCompactPreview(430.dp))
-        assertFalse(editorHeaderUsesCompactPreview(440.dp))
-        assertFalse(editorHeaderUsesCompactPreview(480.dp))
+    fun editorHeaderUsesCompactPreviewOnlyOnNarrowPhonesWithMarkdownPreview() {
+        assertTrue(editorHeaderUsesCompactPreview(360.dp, supportsMarkdownPreview = true))
+        assertTrue(editorHeaderUsesCompactPreview(399.dp, supportsMarkdownPreview = true))
+        assertTrue(editorHeaderUsesCompactPreview(411.dp, supportsMarkdownPreview = true))
+        assertTrue(editorHeaderUsesCompactPreview(430.dp, supportsMarkdownPreview = true))
+        assertFalse(editorHeaderUsesCompactPreview(440.dp, supportsMarkdownPreview = true))
+        assertFalse(editorHeaderUsesCompactPreview(480.dp, supportsMarkdownPreview = true))
+    }
+
+    @Test
+    fun editorHeaderNeverUsesCompactPreviewWithoutMarkdownPreview() {
+        assertFalse(editorHeaderUsesCompactPreview(360.dp, supportsMarkdownPreview = false))
+        assertFalse(editorHeaderUsesCompactPreview(411.dp, supportsMarkdownPreview = false))
+        assertFalse(editorHeaderUsesCompactPreview(430.dp, supportsMarkdownPreview = false))
+        assertFalse(editorHeaderUsesCompactPreview(480.dp, supportsMarkdownPreview = false))
     }
 }

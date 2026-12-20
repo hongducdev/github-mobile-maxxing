@@ -59,10 +59,15 @@ data class EditorTextMetrics(
 private val CompactEditorHeaderMaxWidth = 440.dp
 
 /**
- * On narrow phones the full-screen editor header shows Preview/Write as an icon-only action so
- * the title and subtitle keep enough width; wider layouts keep the labeled text button.
+ * On narrow phones the full-screen editor header switches to a compact two-row layout with an
+ * icon-only Preview/Write action when Markdown preview is supported, so the title and subtitle
+ * keep enough width; wider layouts keep the labeled text button. Editors without Markdown preview
+ * always keep the single-row header.
  */
-fun editorHeaderUsesCompactPreview(maxWidth: Dp): Boolean = maxWidth < CompactEditorHeaderMaxWidth
+fun editorHeaderUsesCompactPreview(
+    maxWidth: Dp,
+    supportsMarkdownPreview: Boolean
+): Boolean = supportsMarkdownPreview && maxWidth < CompactEditorHeaderMaxWidth
 
 fun measureEditorText(text: String): EditorTextMetrics {
     if (text.isEmpty()) return EditorTextMetrics(lines = 0, characters = 0)
@@ -137,7 +142,7 @@ fun MaxxingFullScreenEditorScaffold(
             modifier = Modifier.fillMaxSize().imePadding()
         ) {
         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val compactHeader = editorHeaderUsesCompactPreview(maxWidth)
+        val compactHeader = editorHeaderUsesCompactPreview(maxWidth, supportsMarkdownPreview)
         Column(modifier = Modifier.fillMaxSize()) {
             Surface(color = MaterialTheme.colorScheme.surfaceContainerLow) {
                 Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {

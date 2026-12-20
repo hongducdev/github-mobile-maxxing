@@ -340,6 +340,44 @@ fun applyThreadResolution(
 )
 
 /**
+ * Drops locally retained replies that belonged to a pending review once that review is submitted
+ * or discarded. Already-published local replies stay retained until a server snapshot confirms them.
+ */
+fun dropPendingLocalReplies(
+    pendingLocalReplies: Map<String, List<PullReviewComment>>
+): Map<String, List<PullReviewComment>> {
+    if (pendingLocalReplies.isEmpty()) return pendingLocalReplies
+    return pendingLocalReplies.mapNotNull { (threadId, replies) ->
+        val remaining = replies.filterNot { it.isPending }
+        if (remaining.isEmpty()) null else threadId to remaining
+    }.toMap()
+}
+
+/**
+ * Applies an edited pending comment body to locally retained replies so a later truncated server
+ * snapshot cannot re-attach the stale body.
+ */
+fun updatePendingLocalReplyBody(
+    pendingLocalReplies: Map<String, List<PullReviewComment>>,
+    commentId: String,
+    body: String
+): Map<String, List<PullReviewComment>> {
+    if (pendingLocalReplies.isEmpty() || commentId.isBlank()) return pendingLocalReplies
+    var changed = false
+    val updated = pendingLocalReplies.mapValues { (_, replies) ->
+        replies.map { reply ->
+            if (reply.id == commentId && reply.body != body) {
+                changed = true
+                reply.copy(body = body)
+            } else {
+                reply
+            }
+        }
+    }
+    return if (changed) updated else pendingLocalReplies
+}
+
+/**
  * Drops a deleted/discarded pending comment from local reply retention so a later server snapshot
  * cannot re-attach it as a "missing" just-posted reply.
  */

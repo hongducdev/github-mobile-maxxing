@@ -1,5 +1,12 @@
 package dev.maxxing.github.app.ui
 
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import dev.maxxing.github.model.FileViewedState
 import dev.maxxing.github.model.PullReviewComment
 import dev.maxxing.github.model.PullReviewSyncState
@@ -114,10 +121,11 @@ internal class ThreadReplySubmissionController(
             }
             outcome.replyError?.let { onReplyError(errorMessage(it)) }
             outcome.refreshError?.let { onSyncError(syncErrorMessage(it)) }
+        } catch (err: CancellationException) {
+            throw err
         } catch (err: Throwable) {
             val message = errorMessage(err)
             setReplyUi(getReplyUi().failSubmission(message))
-            if (err is CancellationException) throw err
             onReplyError(message)
         } finally {
             // Safety net for abnormal exits: never leave the composer/busy state stuck.
@@ -468,6 +476,69 @@ internal suspend fun executeFileViewedMutation(
         refreshApplied = refresh.wasLatest && refreshError == null,
         refreshError = refreshError
     )
+}
+
+/**
+ * Holds Review Mode's local sync snapshot and pending-reply retention. Parent snapshots always go
+ * through [applyParentSyncState] instead of resetting the local state, so retained pending replies
+ * and an active pending-comment edit never observe a raw parent snapshot.
+ */
+@Stable
+internal class ReviewModeLocalSyncState(
+    initialParentSyncState: PullReviewSyncState?,
+    private val onSyncStateUpdated: (PullReviewSyncState) -> Unit
+) {
+    val localSyncStateState: MutableState<PullReviewSyncState> = mutableStateOf(
+        initialParentSyncState?.let { incoming ->
+            applyParentSyncState(
+                incoming = incoming,
+                pendingLocalReplies = emptyMap(),
+                lastPublishedState = null
+            )?.localState ?: incoming
+        } ?: PullReviewSyncState()
+    )
+    val pendingLocalRepliesState: MutableState<Map<String, List<PullReviewComment>>> =
+        mutableStateOf(emptyMap())
+    private val lastPublishedSyncStateState = mutableStateOf<PullReviewSyncState?>(null)
+
+    fun publishLocalSyncState(state: PullReviewSyncState) {
+        lastPublishedSyncStateState.value = state
+        onSyncStateUpdated(state)
+    }
+
+    fun updateFromParent(incoming: PullReviewSyncState?) {
+        if (incoming == null) return
+        val applied = applyParentSyncState(
+            incoming = incoming,
+            pendingLocalReplies = pendingLocalRepliesState.value,
+            lastPublishedState = lastPublishedSyncStateState.value
+        ) ?: return
+        localSyncStateState.value = applied.localState
+        pendingLocalRepliesState.value = applied.pendingLocalReplies
+        if (applied.shouldPublish) {
+            publishLocalSyncState(applied.localState)
+        } else {
+            lastPublishedSyncStateState.value = null
+        }
+    }
+}
+
+@Composable
+internal fun rememberReviewModeLocalSyncState(
+    parentSyncState: PullReviewSyncState?,
+    onSyncStateUpdated: (PullReviewSyncState) -> Unit
+): ReviewModeLocalSyncState {
+    val latestOnSyncStateUpdated = rememberUpdatedState(onSyncStateUpdated)
+    val holder = remember {
+        ReviewModeLocalSyncState(
+            initialParentSyncState = parentSyncState,
+            onSyncStateUpdated = { latestOnSyncStateUpdated.value(it) }
+        )
+    }
+    LaunchedEffect(parentSyncState) {
+        holder.updateFromParent(parentSyncState)
+    }
+    return holder
 }
 
 internal data class ParentSyncStateApply(

@@ -5,6 +5,7 @@ package dev.maxxing.github.app.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Rect
@@ -18,7 +19,9 @@ import dev.maxxing.github.model.AppLanguage
 import dev.maxxing.github.model.IssueOrPullDetail
 import dev.maxxing.github.model.IssueOrPullKind
 import dev.maxxing.github.model.IssueOrPullState
+import dev.maxxing.github.model.PendingPullReview
 import dev.maxxing.github.model.PullReviewComment
+import dev.maxxing.github.model.PullReviewSyncState
 import dev.maxxing.github.model.PullReviewThread
 import dev.maxxing.github.model.UserSummary
 import dev.maxxing.github.ui.components.MaxxingFullScreenEditorScaffold
@@ -661,6 +664,108 @@ class MobileReviewActionsLayoutTest {
             previewBounds.top >= titleBounds.bottom,
             "Compact header should place Preview below the title row: title=$titleBounds preview=$previewBounds"
         )
+    }
+
+    @Test
+    fun fullScreenEditorKeepsSingleRowHeaderWithoutMarkdownPreviewAtNarrowWidths() {
+        listOf(360, 411).forEach { width ->
+            val rendered = renderScene(width = width, height = 640) {
+                MaxxingFullScreenEditorScaffold(
+                    title = "Edit Pull Request",
+                    subtitle = "realidkroo/Mochy-Music #255",
+                    saveLabel = "Save",
+                    canSave = true,
+                    isSubmitting = false,
+                    bodyValue = "Body",
+                    onBodyChange = {},
+                    bodyLabel = "Body",
+                    onDismiss = {},
+                    onSave = {},
+                    supportsMarkdownPreview = false
+                )
+            }
+            assertTrue(rendered.texts.any { it == "Edit Pull Request" })
+            assertTrue(rendered.texts.any { it == "Save" })
+            assertFalse(rendered.texts.any { it == "Preview" })
+            assertFalse(rendered.descriptions.any { it == "Preview" })
+            val titleBounds = rendered.textBounds["Edit Pull Request"]
+            assertTrue(titleBounds != null, "Expected title text bounds at ${width}dp")
+            assertTrue(
+                titleBounds.right <= width,
+                "Edit Pull Request title overflowed the ${width}dp viewport: $titleBounds"
+            )
+            val saveBounds = rendered.textBounds["Save"]
+            assertTrue(saveBounds != null, "Expected Save text bounds at ${width}dp")
+            assertTrue(
+                saveBounds.top < titleBounds.bottom,
+                "Without Markdown preview the header must stay single-row at ${width}dp: title=$titleBounds save=$saveBounds"
+            )
+        }
+    }
+
+    @Test
+    fun reviewModeParentUpdatesNeverExposeRawSnapshotWithoutPendingReply() {
+        val pendingReply = comment("c-pending-reply", "Draft reply", isPending = true)
+        val thread = thread("PRRT_1", listOf(comment("c1", "Published comment")))
+        val pendingReview = PendingPullReview(
+            id = "PRR_1",
+            viewerCanUpdate = true,
+            viewerCanDelete = true,
+            comments = listOf(pendingReply)
+        )
+        val initialParent = PullReviewSyncState(threads = listOf(thread))
+        val seededLocal = PullReviewSyncState(
+            pendingReview = pendingReview,
+            threads = listOf(thread.copy(comments = thread.comments + pendingReply))
+        )
+        val parentState = mutableStateOf(initialParent)
+        var holder: ReviewModeLocalSyncState? = null
+        val observedLocalStates = mutableListOf<PullReviewSyncState>()
+        val scene = ImageComposeScene(width = 360, height = 200, density = Density(1f)) {
+            val localState = rememberReviewModeLocalSyncState(parentState.value) {}
+            holder = localState
+            observedLocalStates += localState.localSyncStateState.value
+        }
+        try {
+            scene.render()
+            scene.render()
+            val activeHolder = holder ?: error("Expected local sync state holder")
+            activeHolder.pendingLocalRepliesState.value = mapOf("PRRT_1" to listOf(pendingReply))
+            activeHolder.localSyncStateState.value = seededLocal
+            scene.render()
+            scene.render()
+            observedLocalStates.clear()
+
+            // A parent update omits the locally retained reply; composition must not briefly reset
+            // localSyncState to this raw snapshot before applyParentSyncState runs.
+            parentState.value = PullReviewSyncState(
+                pendingReview = pendingReview,
+                threads = listOf(thread)
+            )
+            scene.render()
+            scene.render()
+
+            assertTrue(observedLocalStates.isNotEmpty(), "Parent update must recompose Review Mode")
+            observedLocalStates.forEach { state ->
+                assertTrue(
+                    state.threads.single().comments.any { it.id == pendingReply.id },
+                    "Raw parent snapshot transiently dropped the pending reply: $state"
+                )
+                assertTrue(
+                    checkPendingCommentAction(state, pendingReply.id, PendingCommentAction.EDIT)
+                        is PendingCommentActionCheck.Allowed,
+                    "Raw parent snapshot transiently cancelled the active pending-comment edit"
+                )
+            }
+            val finalState = activeHolder.localSyncStateState.value
+            assertTrue(finalState.threads.single().comments.any { it.id == pendingReply.id })
+            assertEquals(
+                listOf(pendingReply.id),
+                activeHolder.pendingLocalRepliesState.value["PRRT_1"]?.map { it.id }
+            )
+        } finally {
+            scene.close()
+        }
     }
 
     @Test

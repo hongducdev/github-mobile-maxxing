@@ -462,4 +462,54 @@ class PullReviewHelpersTest {
         assertTrue(merged.state.pendingReview == null)
         assertTrue(merged.pendingLocalReplies.isEmpty())
     }
+
+    @Test
+    fun submitAndDiscardDropPendingRepliesButRetainPublishedReplies() {
+        val pendingReply = reviewComment("pending-reply", body = "Draft reply", isPending = true)
+        val publishedReply = reviewComment("published-reply", body = "Posted reply", isPending = false)
+        val retention = mapOf(
+            "PRRT_1" to listOf(pendingReply),
+            "PRRT_2" to listOf(publishedReply)
+        )
+
+        val kept = dropPendingLocalReplies(retention)
+        assertNull(kept["PRRT_1"], "Pending replies must be dropped after submit/discard")
+        assertEquals(listOf("published-reply"), kept["PRRT_2"]?.map { it.id })
+        assertTrue(dropPendingLocalReplies(emptyMap()).isEmpty())
+
+        val snapshot = PullReviewSyncState(
+            threads = listOf(
+                reviewThread("PRRT_1", listOf(reviewComment("c1"))),
+                reviewThread("PRRT_2", listOf(reviewComment("c2")))
+            )
+        )
+        val merged = mergeReviewSyncRefreshWithLocalReplies(snapshot, kept)
+        assertEquals(listOf("c1"), merged.state.threads.first { it.id == "PRRT_1" }.comments.map { it.id })
+        assertEquals(
+            listOf("c2", "published-reply"),
+            merged.state.threads.first { it.id == "PRRT_2" }.comments.map { it.id }
+        )
+        assertEquals(listOf("published-reply"), merged.pendingLocalReplies["PRRT_2"]?.map { it.id })
+        assertNull(merged.pendingLocalReplies["PRRT_1"])
+    }
+
+    @Test
+    fun updatePendingLocalReplyBodyKeepsRetentionInSyncWithEditedBody() {
+        val editedReply = reviewComment("pending-reply", body = "Before edit", isPending = true)
+        val otherReply = reviewComment("other-reply", body = "Untouched", isPending = true)
+        val retention = mapOf("PRRT_1" to listOf(editedReply, otherReply))
+
+        val updated = updatePendingLocalReplyBody(retention, "pending-reply", "After edit")
+        assertEquals(listOf("After edit", "Untouched"), updated["PRRT_1"]?.map { it.body })
+        assertEquals(listOf("After edit", "Untouched"), updated.getValue("PRRT_1").map { it.body })
+        assertTrue(updatePendingLocalReplyBody(retention, "missing", "Nope") === retention)
+        assertTrue(updatePendingLocalReplyBody(retention, "pending-reply", "Before edit") === retention)
+
+        val snapshot = PullReviewSyncState(
+            threads = listOf(reviewThread("PRRT_1", listOf(reviewComment("c1"))))
+        )
+        val merged = mergeReviewSyncRefreshWithLocalReplies(snapshot, updated)
+        val reattached = merged.state.threads.single().comments.first { it.id == "pending-reply" }
+        assertEquals("After edit", reattached.body)
+    }
 }

@@ -1778,31 +1778,33 @@ private fun IssuePullDetailPaneContent(
                 val title = nextState.title.trim()
                 val body = nextState.body
                 scope.launch {
-                    container.repository.updateIssueOrPullContent(
-                        owner = target.owner,
-                        repo = target.repo,
-                        number = target.number,
-                        nodeId = editContentItem.id,
-                        kind = editContentItem.kind,
-                        title = title,
-                        body = body
-                    ).onSuccess {
-                        editContentState = IssuePullContentEditState()
-                        showEditContentDialog = false
-                        detail = detail?.copy(title = title, body = body)
-                        onMessage(
-                            if (isPrKind) strings.pullRequestUpdatedMessage
-                            else strings.issueUpdatedMessage
-                        )
-                        loadDetail(forceRefresh = true)
-                    }.onFailure { err ->
-                        val msg = strings.errorMessage(
-                            err,
-                            if (isPrKind) strings.failedUpdatePullRequest else strings.failedUpdateIssue
-                        )
-                        editContentState = editContentState.failSubmit(msg)
-                        onMessage(msg)
-                    }
+                    executeIssuePullContentEditSave(
+                        currentState = { editContentState },
+                        applyState = { editContentState = it },
+                        update = {
+                            container.repository.updateIssueOrPullContent(
+                                owner = target.owner,
+                                repo = target.repo,
+                                number = target.number,
+                                nodeId = editContentItem.id,
+                                kind = editContentItem.kind,
+                                title = title,
+                                body = body
+                            )
+                        },
+                        failedMessage = if (isPrKind) strings.failedUpdatePullRequest else strings.failedUpdateIssue,
+                        errorMessage = { err, fallback -> strings.errorMessage(err, fallback) },
+                        onMessage = onMessage,
+                        onUpdated = {
+                            showEditContentDialog = false
+                            detail = detail?.copy(title = title, body = body)
+                            onMessage(
+                                if (isPrKind) strings.pullRequestUpdatedMessage
+                                else strings.issueUpdatedMessage
+                            )
+                            loadDetail(forceRefresh = true)
+                        }
+                    )
                 }
             },
             headerContent = {

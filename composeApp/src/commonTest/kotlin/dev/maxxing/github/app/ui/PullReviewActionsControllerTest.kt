@@ -1182,6 +1182,7 @@ class PullReviewActionsControllerTest {
         val mutationGate = ReviewMutationGate { actionBusy = it }
         val gate = CompletableDeferred<Result<PullReviewComment>>()
         source.replyResult = { _, _ -> gate.await() }
+        val cancelMessages = mutableListOf<String>()
         val controller = ThreadReplySubmissionController(
             source = source,
             session = session,
@@ -1196,8 +1197,8 @@ class PullReviewActionsControllerTest {
             interruptedMessage = "interrupted",
             onPosted = { error("must not post") },
             onPostedMessage = { error("must not post") },
-            onReplyError = {},
-            onSyncError = {}
+            onReplyError = { cancelMessages += it },
+            onSyncError = { cancelMessages += it }
         )
 
         val claim = assertNotNull(controller.claim(targetThread))
@@ -1210,6 +1211,12 @@ class PullReviewActionsControllerTest {
         assertNull(replyUi.busyThreadId)
         assertFalse(actionBusy)
         assertEquals("Reply body", replyUi.replyState.body)
+        assertEquals(
+            "interrupted",
+            replyUi.replyState.errorMessage,
+            "Cancellation must surface the interrupted message instead of a generic failure"
+        )
+        assertTrue(cancelMessages.isEmpty(), "Cancellation must not report a network error")
     }
 
     @Test
@@ -1300,6 +1307,130 @@ class PullReviewActionsControllerTest {
         assertFalse(appliedFinal.shouldPublish)
         assertTrue(appliedFinal.pendingLocalReplies.isEmpty())
         assertEquals(listOf("c1", "c2"), appliedFinal.localState.threads.single().comments.map { it.id })
+    }
+
+    @Test
+    fun pendingReviewSubmitAndDiscardDropPendingRepliesBeforeFollowUpRefresh() = runTest {
+        val pendingReply = comment("pending-reply", body = "Draft reply", isPending = true)
+        val publishedReply = comment("published-reply", body = "Posted reply", isPending = false)
+        val truncatedSnapshot = PullReviewSyncState(
+            threads = listOf(
+                thread("PRRT_1", comments = listOf(comment("c1"))),
+                thread("PRRT_2", comments = listOf(comment("c2")))
+            )
+        )
+
+        suspend fun runMutationExpectingDrop() {
+            val session = ReviewSyncSession()
+            val source = FakePullReviewActionsSource()
+            source.fetchSync = { Result.success(truncatedSnapshot) }
+            val coordinator = ReviewSyncRefreshCoordinator(session, source)
+            var localState = PullReviewSyncState(
+                pendingReview = PendingPullReview(
+                    id = "PRR_pending",
+                    viewerCanUpdate = true,
+                    viewerCanDelete = true,
+                    comments = listOf(pendingReply)
+                ),
+                threads = listOf(
+                    thread("PRRT_1", comments = listOf(comment("c1"), pendingReply)),
+                    thread("PRRT_2", comments = listOf(comment("c2")))
+                )
+            )
+            var pendingMap: Map<String, List<PullReviewComment>> = mapOf(
+                "PRRT_1" to listOf(pendingReply),
+                "PRRT_2" to listOf(publishedReply)
+            )
+            val controller = ReviewMutationRefreshController(
+                coordinator = coordinator,
+                gate = ReviewMutationGate {},
+                currentState = { localState },
+                pendingLocalReplies = { pendingMap },
+                applyOutcome = { outcome ->
+                    assertNull(outcome.error)
+                    localState = outcome.state
+                    pendingMap = outcome.pendingLocalReplies
+                },
+                applyPendingLocalReplies = { pendingMap = it }
+            )
+            val job = assertNotNull(
+                controller.launch(
+                    scope = this,
+                    mutation = { Result.success(Unit) },
+                    onSuccess = { pendingMap = dropPendingLocalReplies(pendingMap) },
+                    onFailure = { error("mutation must not fail") }
+                )
+            )
+            job.join()
+
+            val droppedThread = localState.threads.first { it.id == "PRRT_1" }
+            assertEquals(
+                listOf("c1"),
+                droppedThread.comments.map { it.id },
+                "Pending reply must not be re-attached after submit/discard"
+            )
+            val publishedThread = localState.threads.first { it.id == "PRRT_2" }
+            assertEquals(listOf("c2", "published-reply"), publishedThread.comments.map { it.id })
+            assertNull(localState.pendingReview)
+            assertEquals(listOf("published-reply"), pendingMap["PRRT_2"]?.map { it.id })
+            assertNull(pendingMap["PRRT_1"])
+        }
+
+        runMutationExpectingDrop() // submit review
+        runMutationExpectingDrop() // discard pending review
+    }
+
+    @Test
+    fun editedPendingReplyBodyUpdatesRetentionBeforeFollowUpRefresh() = runTest {
+        val session = ReviewSyncSession()
+        val source = FakePullReviewActionsSource()
+        val pendingReply = comment("pending-reply", body = "Before edit", isPending = true)
+        val truncatedSnapshot = PullReviewSyncState(
+            threads = listOf(thread("PRRT_1", comments = listOf(comment("c1"))))
+        )
+        source.fetchSync = { Result.success(truncatedSnapshot) }
+        val coordinator = ReviewSyncRefreshCoordinator(session, source)
+        var localState = PullReviewSyncState(
+            pendingReview = PendingPullReview(
+                id = "PRR_pending",
+                viewerCanUpdate = true,
+                comments = listOf(pendingReply)
+            ),
+            threads = listOf(thread("PRRT_1", comments = listOf(comment("c1"), pendingReply)))
+        )
+        var pendingMap: Map<String, List<PullReviewComment>> =
+            mapOf("PRRT_1" to listOf(pendingReply))
+        val controller = ReviewMutationRefreshController(
+            coordinator = coordinator,
+            gate = ReviewMutationGate {},
+            currentState = { localState },
+            pendingLocalReplies = { pendingMap },
+            applyOutcome = { outcome ->
+                assertNull(outcome.error)
+                localState = outcome.state
+                pendingMap = outcome.pendingLocalReplies
+            },
+            applyPendingLocalReplies = { pendingMap = it }
+        )
+        val job = assertNotNull(
+            controller.launch(
+                scope = this,
+                mutation = { Result.success(Unit) },
+                onSuccess = {
+                    pendingMap = updatePendingLocalReplyBody(
+                        pendingMap,
+                        pendingReply.id,
+                        "After edit"
+                    )
+                },
+                onFailure = { error("mutation must not fail") }
+            )
+        )
+        job.join()
+
+        val reattached = localState.threads.single().comments.first { it.id == pendingReply.id }
+        assertEquals("After edit", reattached.body)
+        assertEquals("After edit", pendingMap.getValue("PRRT_1").single().body)
     }
 
     @Test

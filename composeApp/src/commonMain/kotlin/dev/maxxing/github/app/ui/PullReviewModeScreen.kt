@@ -203,31 +203,12 @@ internal fun PullReviewModeScreen(
         pageCount = { entries.size.coerceAtLeast(1) }
     )
 
-    var localSyncState by remember(syncState) { mutableStateOf(syncState ?: PullReviewSyncState()) }
-    var pendingLocalReplies by remember {
-        mutableStateOf<Map<String, List<PullReviewComment>>>(emptyMap())
-    }
-    var lastPublishedSyncState by remember { mutableStateOf<PullReviewSyncState?>(null) }
+    val localSyncStateHolder = rememberReviewModeLocalSyncState(syncState, onSyncStateUpdated)
+    var localSyncState by localSyncStateHolder.localSyncStateState
+    var pendingLocalReplies by localSyncStateHolder.pendingLocalRepliesState
 
     fun publishLocalSyncState(state: PullReviewSyncState) {
-        lastPublishedSyncState = state
-        onSyncStateUpdated(state)
-    }
-
-    LaunchedEffect(syncState) {
-        val incoming = syncState ?: return@LaunchedEffect
-        val applied = applyParentSyncState(
-            incoming = incoming,
-            pendingLocalReplies = pendingLocalReplies,
-            lastPublishedState = lastPublishedSyncState
-        ) ?: return@LaunchedEffect
-        localSyncState = applied.localState
-        pendingLocalReplies = applied.pendingLocalReplies
-        if (applied.shouldPublish) {
-            publishLocalSyncState(applied.localState)
-        } else {
-            lastPublishedSyncState = null
-        }
+        localSyncStateHolder.publishLocalSyncState(state)
     }
 
     var wrapLines by remember { mutableStateOf(true) }
@@ -509,7 +490,7 @@ internal fun PullReviewModeScreen(
                 )
             },
             onSuccess = {
-                pendingLocalReplies = emptyMap()
+                pendingLocalReplies = dropPendingLocalReplies(pendingLocalReplies)
                 showSubmitSheet = false
                 onMessage(strings.reviewModePendingDiscarded)
             },
@@ -534,6 +515,7 @@ internal fun PullReviewModeScreen(
                 )
             },
             onSuccess = {
+                pendingLocalReplies = dropPendingLocalReplies(pendingLocalReplies)
                 reviewSummaryBody = ""
                 showSubmitSheet = false
                 onMessage(strings.issueReviewSubmitted(strings.reviewEventLabel(event)))
@@ -1384,6 +1366,11 @@ internal fun PullReviewModeScreen(
                             )
                         },
                         onSuccess = {
+                            pendingLocalReplies = updatePendingLocalReplyBody(
+                                pendingLocalReplies,
+                                editing.id,
+                                finalBody
+                            )
                             onMessage(strings.reviewModePendingUpdated)
                             composerState = composerState.succeedSubmit()
                         },
