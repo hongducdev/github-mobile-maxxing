@@ -437,6 +437,7 @@ fileStatusRenamed	名前変更
 fileUntitledName	ファイル
 filterNotificationsPlaceholder	通知を絞り込み...
 filterPullFilesPlaceholder	ファイル名で絞り込み...
+filterReposPlaceholder	リポジトリを絞り込み...
 follow	フォロー
 followScopeErrorHint	トークンに 'user:follow' スコープがない可能性があります。設定からサインアウトして、再度サインインしてください。
 followUpdateFailed	フォロー状態の更新に失敗しました
@@ -669,6 +670,7 @@ navRepos	リポジトリ
 navSettings	設定
 newAction	新規
 noFileDiffs	このプルリクエストのファイル差分はありません。
+noFilteredRepos	「zqa1」に一致するリポジトリはありません。
 noFollowersYet	フォロワーはまだいません。
 noGistsFound	Gist が見つかりません。
 noIssuesOrPrsBodyAll	「zqa1」に一致する項目はありません。

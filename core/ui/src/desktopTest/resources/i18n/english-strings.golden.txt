@@ -437,6 +437,7 @@ fileStatusRenamed	REN
 fileUntitledName	file
 filterNotificationsPlaceholder	Filter by repo or title...
 filterPullFilesPlaceholder	Filter files by name...
+filterReposPlaceholder	Filter repositories...
 follow	Follow
 followScopeErrorHint	Your token may lack the 'user:follow' scope — sign out and sign in again (or add 'user:follow' scope).
 followUpdateFailed	Follow update failed
@@ -669,6 +670,7 @@ navRepos	Repos
 navSettings	Settings
 newAction	New
 noFileDiffs	No file diffs returned for this pull request.
+noFilteredRepos	No repositories matched "zqa1".
 noFollowersYet	No followers yet.
 noGistsFound	No gists found.
 noIssuesOrPrsBodyAll	There are no all items for 'zqa1'.

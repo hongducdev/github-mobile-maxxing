@@ -437,6 +437,7 @@ fileStatusRenamed	重新命名
 fileUntitledName	檔案
 filterNotificationsPlaceholder	按倉庫或標題篩選...
 filterPullFilesPlaceholder	按檔名篩選...
+filterReposPlaceholder	篩選倉庫...
 follow	關注
 followScopeErrorHint	你的令牌可能缺少 'user:follow' 權限範圍——請退出登入並重新登入（或新增 'user:follow' 權限）。
 followUpdateFailed	關注狀態更新失敗
@@ -669,6 +670,7 @@ navRepos	倉庫
 navSettings	設定
 newAction	新建
 noFileDiffs	此拉取請求沒有檔案差異。
+noFilteredRepos	沒有與“zqa1”匹配的倉庫。
 noFollowersYet	暫無關注者。
 noGistsFound	未找到 Gist。
 noIssuesOrPrsBodyAll	沒有與“zqa1”匹配的項。

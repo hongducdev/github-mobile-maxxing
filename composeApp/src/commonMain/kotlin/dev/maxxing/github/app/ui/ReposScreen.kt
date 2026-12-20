@@ -87,6 +87,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
@@ -218,6 +220,94 @@ internal enum class RepoListTab {
     MINE,
     STARRED,
     SEARCH
+}
+
+internal fun filterRepoSummaries(
+    repos: List<RepoSummary>,
+    query: String
+): List<RepoSummary> {
+    val q = query.trim()
+    if (q.isEmpty()) return repos
+    return repos.filter { repo ->
+        repo.name.contains(q, ignoreCase = true) ||
+            repo.owner.contains(q, ignoreCase = true) ||
+            repo.fullName.contains(q, ignoreCase = true) ||
+            repo.description?.contains(q, ignoreCase = true) == true ||
+            repo.language?.contains(q, ignoreCase = true) == true
+    }
+}
+
+internal fun shouldShowLocalRepoFilter(isLocalFilterActive: Boolean, query: String): Boolean =
+    isLocalFilterActive || query.isNotEmpty()
+
+internal data class RepoListSearchAffordanceResult(
+    val activeTab: RepoListTab,
+    val isLocalFilterActive: Boolean,
+    val clearLocalFilter: Boolean,
+    val expandHeader: Boolean
+)
+
+internal fun onRepoListSearchAffordanceClick(
+    activeTab: RepoListTab,
+    isLocalFilterActive: Boolean
+): RepoListSearchAffordanceResult = when (activeTab) {
+    RepoListTab.SEARCH -> RepoListSearchAffordanceResult(
+        activeTab = RepoListTab.SEARCH,
+        isLocalFilterActive = false,
+        clearLocalFilter = false,
+        expandHeader = true
+    )
+    RepoListTab.MINE, RepoListTab.STARRED -> if (isLocalFilterActive) {
+        RepoListSearchAffordanceResult(
+            activeTab = activeTab,
+            isLocalFilterActive = false,
+            clearLocalFilter = true,
+            expandHeader = false
+        )
+    } else {
+        RepoListSearchAffordanceResult(
+            activeTab = activeTab,
+            isLocalFilterActive = true,
+            clearLocalFilter = false,
+            expandHeader = true
+        )
+    }
+}
+
+@Composable
+internal fun RepoLocalFilterField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onClear: () -> Unit,
+    onSearch: () -> Unit,
+    visibleCount: Int,
+    totalCount: Int,
+    focusRequester: FocusRequester,
+    modifier: Modifier = Modifier
+) {
+    val strings = appStrings()
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text(strings.filterReposPlaceholder) },
+        leadingIcon = { Icon(Lucide.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+        suffix = {
+            Text(
+                text = "$visibleCount/$totalCount",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        },
+        trailingIcon = {
+            IconButton(onClick = onClear) {
+                Icon(Lucide.X, contentDescription = strings.clear, modifier = Modifier.size(16.dp))
+            }
+        },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+        modifier = modifier.fillMaxWidth().focusRequester(focusRequester)
+    )
 }
 
 @Composable
@@ -424,6 +514,9 @@ private fun RepoListPane(
     var searchKind by remember { mutableStateOf(GlobalSearchKind.REPOSITORIES) }
     var searchQuery by remember { mutableStateOf("") }
     var submittedSearchQuery by remember { mutableStateOf("") }
+    var mineFilterQuery by remember { mutableStateOf("") }
+    var starredFilterQuery by remember { mutableStateOf("") }
+    var isLocalFilterActive by remember { mutableStateOf(false) }
     var trendingLang by remember { mutableStateOf("All") }
 
     var repos by remember {
@@ -457,18 +550,53 @@ private fun RepoListPane(
     }
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+    val localFilterFocusRequester = remember { FocusRequester() }
     val headerTracker = remember { RepoHeaderCollapseTracker() }
-    val headerNestedScroll = remember(headerTracker) {
-        headerTracker.toNestedScrollConnection { !(activeTab == RepoListTab.SEARCH && isSearchFocused) }
+    val localFilterQuery = when (activeTab) {
+        RepoListTab.MINE -> mineFilterQuery
+        RepoListTab.STARRED -> starredFilterQuery
+        RepoListTab.SEARCH -> ""
     }
-    val showExpandedHeader = !headerTracker.isCollapsed || (activeTab == RepoListTab.SEARCH && isSearchFocused)
+    val localFilterVisible = activeTab != RepoListTab.SEARCH &&
+        shouldShowLocalRepoFilter(isLocalFilterActive, localFilterQuery)
+    val localFilteredActiveRepos = remember(repos, activeTab, localFilterQuery) {
+        if (activeTab == RepoListTab.SEARCH) repos else filterRepoSummaries(repos, localFilterQuery)
+    }
+    val headerNestedScroll = remember(headerTracker) {
+        headerTracker.toNestedScrollConnection {
+            !(activeTab == RepoListTab.SEARCH && isSearchFocused) &&
+                !(activeTab != RepoListTab.SEARCH && shouldShowLocalRepoFilter(isLocalFilterActive, localFilterQuery))
+        }
+    }
+    val showExpandedHeader = !headerTracker.isCollapsed ||
+        (activeTab == RepoListTab.SEARCH && isSearchFocused) ||
+        localFilterVisible
     val headerVerticalPadding by animateDpAsState(
         if (showExpandedHeader) MaxxingTopHeaderDefaults.ExpandedVerticalPadding
         else MaxxingTopHeaderDefaults.CollapsedVerticalPadding
     )
 
+    fun setLocalFilterQuery(tab: RepoListTab, value: String) {
+        when (tab) {
+            RepoListTab.MINE -> mineFilterQuery = value
+            RepoListTab.STARRED -> starredFilterQuery = value
+            RepoListTab.SEARCH -> Unit
+        }
+    }
+
     LaunchedEffect(activeTab, searchKind) {
         headerTracker.expand()
+    }
+
+    LaunchedEffect(activeTab) {
+        isLocalFilterActive = false
+        focusManager.clearFocus()
+    }
+
+    LaunchedEffect(activeTab, isLocalFilterActive) {
+        if (activeTab != RepoListTab.SEARCH && isLocalFilterActive) {
+            localFilterFocusRequester.requestFocus()
+        }
     }
 
     fun loadTrending(langLabel: String = trendingLang, forceRefresh: Boolean = false) {
@@ -615,6 +743,16 @@ private fun RepoListPane(
         else -> false
     }
 
+    val clearLocalFilterForActiveTab: () -> Unit = {
+        setLocalFilterQuery(activeTab, "")
+        focusManager.clearFocus()
+        isLocalFilterActive = false
+    }
+    val submitLocalFilterSearch: () -> Unit = {
+        focusManager.clearFocus()
+        if (localFilterQuery.isEmpty()) isLocalFilterActive = false
+    }
+
     Box(modifier = Modifier.fillMaxSize()) {
     Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
         Column(modifier = Modifier.padding(horizontal = MaxxingTopHeaderDefaults.HorizontalPadding, vertical = headerVerticalPadding)) {
@@ -628,6 +766,20 @@ private fun RepoListPane(
                     maxLines = 1,
                     modifier = Modifier.weight(1f)
                 )
+                if (expressiveUiEnabled && localFilterVisible) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = MaterialTheme.colorScheme.secondaryContainer,
+                        modifier = Modifier.padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "${localFilteredActiveRepos.size}/${repos.size}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                        )
+                    }
+                }
                 if (expressiveUiEnabled) {
                     MaxxingHeaderActionButton(
                         label = strings.newAction,
@@ -648,13 +800,83 @@ private fun RepoListPane(
                     }
                 }
             }
-            MaxxingCollapsibleSection(visible = showExpandedHeader && (!expressiveUiEnabled || activeTab == RepoListTab.SEARCH)) {
+            MaxxingCollapsibleSection(
+                visible = showExpandedHeader && (!expressiveUiEnabled || activeTab == RepoListTab.SEARCH || localFilterVisible)
+            ) {
                 Column {
                     if (!expressiveUiEnabled) {
                         Spacer(Modifier.height(MaxxingTopHeaderDefaults.TabBarTopSpacing))
                         RepoListTabRow(
                             activeTab = activeTab,
                             onSelectTab = { activeTab = it }
+                        )
+                        if (activeTab != RepoListTab.SEARCH) {
+                            Spacer(Modifier.height(6.dp))
+                            if (!localFilterVisible) {
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = MaterialTheme.colorScheme.surfaceContainerLowest,
+                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(52.dp)
+                                        .clickable { isLocalFilterActive = true }
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Icon(
+                                            Lucide.Search,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp),
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                        Text(
+                                            text = strings.filterReposPlaceholder,
+                                            style = MaterialTheme.typography.bodyLarge,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(
+                                            shape = MaterialTheme.shapes.small,
+                                            color = MaterialTheme.colorScheme.secondaryContainer
+                                        ) {
+                                            Text(
+                                                text = "${localFilteredActiveRepos.size} / ${repos.size}",
+                                                style = MaterialTheme.typography.labelMedium,
+                                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                RepoLocalFilterField(
+                                    value = localFilterQuery,
+                                    onValueChange = { setLocalFilterQuery(activeTab, it) },
+                                    onClear = clearLocalFilterForActiveTab,
+                                    onSearch = submitLocalFilterSearch,
+                                    visibleCount = localFilteredActiveRepos.size,
+                                    totalCount = repos.size,
+                                    focusRequester = localFilterFocusRequester
+                                )
+                            }
+                        }
+                    }
+                    if (expressiveUiEnabled && activeTab != RepoListTab.SEARCH && localFilterVisible) {
+                        Spacer(Modifier.height(6.dp))
+                        RepoLocalFilterField(
+                            value = localFilterQuery,
+                            onValueChange = { setLocalFilterQuery(activeTab, it) },
+                            onClear = clearLocalFilterForActiveTab,
+                            onSearch = submitLocalFilterSearch,
+                            visibleCount = localFilteredActiveRepos.size,
+                            totalCount = repos.size,
+                            focusRequester = localFilterFocusRequester
                         )
                     }
                     if (activeTab == RepoListTab.SEARCH) {
@@ -802,6 +1024,16 @@ private fun RepoListPane(
                         container.repository.peekSearchRepositories(trimmedQuery).orEmpty()
                     else -> emptyList()
                 }
+                val pageFilterQuery = when (pageTab) {
+                    RepoListTab.MINE -> mineFilterQuery
+                    RepoListTab.STARRED -> starredFilterQuery
+                    RepoListTab.SEARCH -> ""
+                }
+                val pageFilteredRepos = remember(pageRepos, pageTab, pageFilterQuery) {
+                    if (pageTab == RepoListTab.SEARCH) pageRepos else filterRepoSummaries(pageRepos, pageFilterQuery)
+                }
+                val pageFilterActive = pageTab != RepoListTab.SEARCH && pageFilterQuery.isNotBlank()
+                val pageFilterNoMatches = pageFilterActive && pageRepos.isNotEmpty() && pageFilteredRepos.isEmpty()
                 val pageIssueHits = when {
                     isPageActive -> issueHits
                     pageTab == RepoListTab.SEARCH && submittedSearchQuery.isNotBlank() && searchKind == GlobalSearchKind.ISSUES_PRS ->
@@ -874,6 +1106,21 @@ private fun RepoListPane(
                             actionLabel = strings.retry,
                             onAction = { loadRepos(forceRefresh = true) },
                             iconTint = MaterialTheme.colorScheme.error
+                        )
+                    }
+
+                    pageFilterNoMatches -> {
+                        MaxxingCenteredEmptyState(
+                            icon = Lucide.Search,
+                            title = strings.noFilteredRepos(pageFilterQuery.trim()),
+                            actionLabel = strings.clear,
+                            onAction = {
+                                setLocalFilterQuery(pageTab, "")
+                                if (isPageActive) {
+                                    focusManager.clearFocus()
+                                    isLocalFilterActive = false
+                                }
+                            }
                         )
                     }
 
@@ -977,13 +1224,18 @@ private fun RepoListPane(
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             items(
-                                items = pageRepos,
+                                items = pageFilteredRepos,
                                 key = { it.id },
                                 contentType = { "repo_summary" }
                             ) { repo ->
                                 RepoSummaryCard(repo = repo, onClick = { onSelectRepo(repo) })
                             }
-                            if (isPageActive && pageTab == RepoListTab.STARRED && hasMoreStarred) {
+                            if (
+                                isPageActive &&
+                                pageTab == RepoListTab.STARRED &&
+                                hasMoreStarred &&
+                                (!pageFilterActive || pageFilteredRepos.isNotEmpty())
+                            ) {
                                 item(key = "starred_load_more", contentType = "load_more") {
                                     LaunchedEffect(pageRepos.size, hasMoreStarred) {
                                         if (!isLoadingMoreStarred && hasMoreStarred) {
@@ -1060,23 +1312,30 @@ private fun RepoListPane(
                             )
                         },
                         rightContent = {
+                            val dockSearchSelected = activeTab == RepoListTab.SEARCH || isLocalFilterActive
                             MaxxingDockCircleButton(
                                 icon = Lucide.Search,
-                                contentDescription = strings.repoTabExplore,
-                                containerColor = if (activeTab == RepoListTab.SEARCH) {
+                                contentDescription = if (activeTab == RepoListTab.SEARCH) strings.repoTabExplore else strings.filterReposPlaceholder,
+                                containerColor = if (dockSearchSelected) {
                                     MaterialTheme.colorScheme.primaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.surfaceContainerHigh
                                 },
-                                contentColor = if (activeTab == RepoListTab.SEARCH) {
+                                contentColor = if (dockSearchSelected) {
                                     MaterialTheme.colorScheme.onPrimaryContainer
                                 } else {
                                     MaterialTheme.colorScheme.onSurface
                                 },
                                 onClick = {
                                     listFilterExpanded = false
-                                    activeTab = RepoListTab.SEARCH
-                                    headerTracker.expand()
+                                    val result = onRepoListSearchAffordanceClick(activeTab, isLocalFilterActive)
+                                    if (result.clearLocalFilter) {
+                                        setLocalFilterQuery(activeTab, "")
+                                        focusManager.clearFocus()
+                                    }
+                                    activeTab = result.activeTab
+                                    isLocalFilterActive = result.isLocalFilterActive
+                                    if (result.expandHeader) headerTracker.expand()
                                 }
                             )
                         }
