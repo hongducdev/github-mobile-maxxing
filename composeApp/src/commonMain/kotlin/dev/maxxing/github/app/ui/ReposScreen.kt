@@ -213,6 +213,7 @@ import dev.maxxing.github.ui.components.expressiveAnimateContentSize
 import dev.maxxing.github.ui.components.formatCompactCount
 import dev.maxxing.github.ui.components.parseHexColor
 import dev.maxxing.github.ui.components.rememberNormalizedMarkdownSections
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
@@ -244,6 +245,7 @@ internal fun shouldShowLocalRepoFilter(isLocalFilterActive: Boolean, query: Stri
 internal enum class RepoLocalFilterEmptyMode {
     NONE,
     LOADING_MORE_STARRED,
+    RETRY_MORE_STARRED,
     NO_MATCHES
 }
 
@@ -253,15 +255,97 @@ internal fun repoLocalFilterEmptyMode(
     filterActive: Boolean,
     hasLoadedRepos: Boolean,
     filteredReposEmpty: Boolean,
-    hasMoreStarred: Boolean
+    hasMoreStarred: Boolean,
+    starredPageLoadFailed: Boolean = false
 ): RepoLocalFilterEmptyMode {
     if (pageTab == RepoListTab.SEARCH || !filterActive || !hasLoadedRepos || !filteredReposEmpty) {
         return RepoLocalFilterEmptyMode.NONE
     }
-    return if (pageTab == RepoListTab.STARRED && isPageActive && hasMoreStarred) {
-        RepoLocalFilterEmptyMode.LOADING_MORE_STARRED
-    } else {
-        RepoLocalFilterEmptyMode.NO_MATCHES
+    if (pageTab == RepoListTab.STARRED && isPageActive) {
+        return when {
+            starredPageLoadFailed -> RepoLocalFilterEmptyMode.RETRY_MORE_STARRED
+            hasMoreStarred -> RepoLocalFilterEmptyMode.LOADING_MORE_STARRED
+            else -> RepoLocalFilterEmptyMode.NO_MATCHES
+        }
+    }
+    return RepoLocalFilterEmptyMode.NO_MATCHES
+}
+
+internal data class RepoStarredPaginationState(
+    val hasMore: Boolean = false,
+    val loadFailed: Boolean = false,
+    val isLoadingMore: Boolean = false,
+    val isReloading: Boolean = false,
+    val dataGeneration: Int = 0,
+    val loadGeneration: Int = 0
+) {
+    fun startReload(): RepoStarredPaginationState =
+        copy(dataGeneration = dataGeneration + 1, loadFailed = false, isReloading = true)
+
+    fun finishReload(generation: Int, hasMore: Boolean? = null): RepoStarredPaginationState =
+        if (generation != dataGeneration) {
+            this
+        } else {
+            copy(
+                hasMore = hasMore ?: this.hasMore,
+                loadFailed = false,
+                isReloading = false
+            )
+        }
+
+    fun clearFailureForRetry(): RepoStarredPaginationState =
+        if (!loadFailed) {
+            this
+        } else {
+            copy(loadFailed = false, loadGeneration = loadGeneration + 1)
+        }
+}
+
+internal suspend fun executeStarredPageLoad(
+    currentState: () -> RepoStarredPaginationState,
+    applyState: (RepoStarredPaginationState) -> Unit,
+    isActive: () -> Boolean,
+    loadPage: suspend () -> Result<List<RepoSummary>>,
+    readHasMore: () -> Boolean,
+    applyRepos: (List<RepoSummary>) -> Unit
+) {
+    val start = currentState()
+    if (start.isLoadingMore || !start.hasMore || start.loadFailed || start.isReloading) return
+    val dataGeneration = start.dataGeneration
+    applyState(start.copy(isLoadingMore = true))
+    try {
+        val result = try {
+            loadPage()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
+        result
+            .onSuccess { updated ->
+                if (dataGeneration == currentState().dataGeneration && isActive()) {
+                    applyRepos(updated)
+                    applyState(
+                        currentState().copy(
+                            hasMore = readHasMore(),
+                            loadFailed = false
+                        )
+                    )
+                }
+            }
+            .onFailure {
+                if (dataGeneration == currentState().dataGeneration && isActive()) {
+                    applyState(currentState().copy(loadFailed = true))
+                }
+            }
+    } finally {
+        val latest = currentState()
+        applyState(
+            latest.copy(
+                isLoadingMore = false,
+                loadGeneration = latest.loadGeneration + 1
+            )
+        )
     }
 }
 
@@ -556,9 +640,13 @@ private fun RepoListPane(
 
     var isLoading by remember { mutableStateOf(repos.isEmpty()) }
     var isRefreshing by remember { mutableStateOf(false) }
-    var isLoadingMoreStarred by remember { mutableStateOf(false) }
-    var starredLoadGeneration by remember { mutableStateOf(0) }
-    var hasMoreStarred by remember { mutableStateOf(container.repository.hasMoreStarredRepositories()) }
+    var starredPagination by remember {
+        mutableStateOf(
+            RepoStarredPaginationState(
+                hasMore = container.repository.hasMoreStarredRepositories()
+            )
+        )
+    }
     var errorMsg by remember { mutableStateOf<String?>(null) }
     var requestSeq by remember { mutableStateOf(0) }
     var showCreateRepoDialog by remember { mutableStateOf(false) }
@@ -605,7 +693,14 @@ private fun RepoListPane(
     fun setLocalFilterQuery(tab: RepoListTab, value: String) {
         when (tab) {
             RepoListTab.MINE -> mineFilterQuery = value
-            RepoListTab.STARRED -> starredFilterQuery = value
+            RepoListTab.STARRED -> {
+                val changed = value != starredFilterQuery
+                starredFilterQuery = value
+                if (changed) {
+                    val next = starredPagination.clearFailureForRetry()
+                    if (next != starredPagination) starredPagination = next
+                }
+            }
             RepoListTab.SEARCH -> Unit
         }
     }
@@ -670,6 +765,12 @@ private fun RepoListPane(
         }
 
         val currentSeq = ++requestSeq
+        var starredReloadGeneration = -1
+        if (targetTab == RepoListTab.STARRED) {
+            val next = starredPagination.startReload()
+            starredPagination = next
+            starredReloadGeneration = next.dataGeneration
+        }
         scope.launch {
             when (targetTab) {
                 RepoListTab.MINE -> {
@@ -715,17 +816,32 @@ private fun RepoListPane(
                     }
                     .onFailure { errorMsg = strings.errorMessage(it, strings.failedLoadRepos); isLoading = false; isRefreshing = false }
                 RepoListTab.STARRED -> container.repository.getStarredRepositories(forceRefresh = forceRefresh)
-                    .also { if (requestSeq != currentSeq || activeTab != targetTab) return@launch }
+                    .also {
+                        if (requestSeq != currentSeq || activeTab != targetTab) {
+                            if (starredReloadGeneration == starredPagination.dataGeneration) {
+                                starredPagination = starredPagination.finishReload(starredReloadGeneration)
+                            }
+                            return@launch
+                        }
+                    }
                     .onSuccess {
                         repos = it
-                        hasMoreStarred = container.repository.hasMoreStarredRepositories()
+                        starredPagination = starredPagination.finishReload(
+                            generation = starredReloadGeneration,
+                            hasMore = container.repository.hasMoreStarredRepositories()
+                        )
                         isLoading = false
                         isRefreshing = false
                         if (container.repository.peekViewerRepositories() == null) {
                             scope.launch { container.repository.getViewerRepositories(forceRefresh = false) }
                         }
                     }
-                    .onFailure { errorMsg = strings.errorMessage(it, strings.failedLoadStarredRepos); isLoading = false; isRefreshing = false }
+                    .onFailure {
+                        errorMsg = strings.errorMessage(it, strings.failedLoadStarredRepos)
+                        starredPagination = starredPagination.finishReload(starredReloadGeneration)
+                        isLoading = false
+                        isRefreshing = false
+                    }
                 RepoListTab.SEARCH -> when (targetSearchKind) {
                     GlobalSearchKind.REPOSITORIES -> container.repository.searchRepositories(trimmedQuery, forceRefresh = forceRefresh)
                         .also { if (requestSeq != currentSeq || activeTab != targetTab || searchKind != targetSearchKind) return@launch }
@@ -748,25 +864,18 @@ private fun RepoListPane(
         }
     }
 
-    suspend fun loadNextStarredPage() {
-        if (isLoadingMoreStarred || !hasMoreStarred) return
-        isLoadingMoreStarred = true
-        var completed = false
-        try {
-            container.repository.loadMoreStarredRepositories()
-                .onSuccess { updated ->
-                    if (activeTab == RepoListTab.STARRED) {
-                        repos = updated
-                    }
-                    hasMoreStarred = container.repository.hasMoreStarredRepositories()
-                }
-                .onFailure {
-                    hasMoreStarred = false
-                }
-            completed = true
-        } finally {
-            isLoadingMoreStarred = false
-            if (completed) starredLoadGeneration++
+    fun loadNextStarredPage() {
+        val state = starredPagination
+        if (state.isLoadingMore || !state.hasMore || state.loadFailed || state.isReloading) return
+        scope.launch {
+            executeStarredPageLoad(
+                currentState = { starredPagination },
+                applyState = { starredPagination = it },
+                isActive = { activeTab == RepoListTab.STARRED },
+                loadPage = { container.repository.loadMoreStarredRepositories() },
+                readHasMore = { container.repository.hasMoreStarredRepositories() },
+                applyRepos = { repos = it }
+            )
         }
     }
 
@@ -1087,7 +1196,8 @@ private fun RepoListPane(
                     filterActive = pageFilterActive,
                     hasLoadedRepos = pageRepos.isNotEmpty(),
                     filteredReposEmpty = pageFilteredRepos.isEmpty(),
-                    hasMoreStarred = hasMoreStarred
+                    hasMoreStarred = starredPagination.hasMore,
+                    starredPageLoadFailed = starredPagination.loadFailed
                 )
                 val pageFilterNoMatches = pageFilterEmptyMode == RepoLocalFilterEmptyMode.NO_MATCHES
                 val pageIssueHits = when {
@@ -1166,8 +1276,18 @@ private fun RepoListPane(
                     }
 
                     pageFilterEmptyMode == RepoLocalFilterEmptyMode.LOADING_MORE_STARRED -> {
-                        LaunchedEffect(pageRepos.size, hasMoreStarred, starredLoadGeneration) {
-                            if (!isLoadingMoreStarred && hasMoreStarred) {
+                        LaunchedEffect(
+                            pageRepos.size,
+                            starredPagination.hasMore,
+                            starredPagination.loadGeneration,
+                            starredPagination.isReloading,
+                            starredPagination.dataGeneration
+                        ) {
+                            if (!starredPagination.isLoadingMore &&
+                                starredPagination.hasMore &&
+                                !starredPagination.loadFailed &&
+                                !starredPagination.isReloading
+                            ) {
                                 loadNextStarredPage()
                             }
                         }
@@ -1179,6 +1299,18 @@ private fun RepoListPane(
                         ) {
                             MaxxingLoadingState(message = strings.loadingResults)
                         }
+                    }
+
+                    pageFilterEmptyMode == RepoLocalFilterEmptyMode.RETRY_MORE_STARRED -> {
+                        MaxxingCenteredEmptyState(
+                            icon = Lucide.ShieldAlert,
+                            title = strings.failedLoadStarredRepos,
+                            actionLabel = strings.retry,
+                            onAction = {
+                                starredPagination = starredPagination.clearFailureForRetry()
+                            },
+                            iconTint = MaterialTheme.colorScheme.error
+                        )
                     }
 
                     pageFilterNoMatches -> {
@@ -1302,18 +1434,47 @@ private fun RepoListPane(
                             ) { repo ->
                                 RepoSummaryCard(repo = repo, onClick = { onSelectRepo(repo) })
                             }
-                            if (isPageActive && pageTab == RepoListTab.STARRED && hasMoreStarred) {
+                            if (isPageActive &&
+                                pageTab == RepoListTab.STARRED &&
+                                starredPagination.hasMore &&
+                                !pageFilterActive
+                            ) {
                                 item(key = "starred_load_more", contentType = "load_more") {
-                                    LaunchedEffect(pageRepos.size, hasMoreStarred, starredLoadGeneration) {
-                                        if (!isLoadingMoreStarred && hasMoreStarred) {
-                                            loadNextStarredPage()
+                                    if (starredPagination.loadFailed) {
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            TextButton(
+                                                onClick = {
+                                                    starredPagination = starredPagination.clearFailureForRetry()
+                                                }
+                                            ) {
+                                                Text(strings.retry)
+                                            }
                                         }
-                                    }
-                                    Box(
-                                        modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        MaxxingWavyProgress()
+                                    } else {
+                                        LaunchedEffect(
+                                            pageRepos.size,
+                                            starredPagination.hasMore,
+                                            starredPagination.loadGeneration,
+                                            starredPagination.isReloading,
+                                            starredPagination.dataGeneration
+                                        ) {
+                                            if (!starredPagination.isLoadingMore &&
+                                                starredPagination.hasMore &&
+                                                !starredPagination.loadFailed &&
+                                                !starredPagination.isReloading
+                                            ) {
+                                                loadNextStarredPage()
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 12.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            MaxxingWavyProgress()
+                                        }
                                     }
                                 }
                             }
