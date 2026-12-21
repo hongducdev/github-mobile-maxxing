@@ -766,11 +766,19 @@ primaryFontDesc	Used first for Latin text, numbers, and symbols
 primaryFontLabel	Primary Font
 privateBadge	Private
 privateRepo	Private repository
+profileEmailLabel	Email
+profileFollowersCount	7301 followers
+profileFollowingCount	7301 following
+profileHighlightCampusExpert	Campus Expert
+profileHighlightDeveloperProgram	Developer Program Member
+profileHighlightGitHubStar	GitHub Star
+profileSendEmail	Send email
 profileTabActivity	Activity
 profileTabFollowers	Followers
 profileTabFollowing	Following
 profileTabRepos	Repos
 profileTabStarred	Starred
+profileWebsiteLabel	Website
 providerGitHub	GitHub
 providerLocal	Local
 providerOthers	Others

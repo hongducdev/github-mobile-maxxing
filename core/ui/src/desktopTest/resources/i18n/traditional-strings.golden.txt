@@ -766,11 +766,19 @@ primaryFontDesc	優先用於拉丁文字、數字和符號
 primaryFontLabel	主字型
 privateBadge	私有
 privateRepo	私有倉庫
+profileEmailLabel	電子郵件
+profileFollowersCount	7301 關注者
+profileFollowingCount	7301 關注中
+profileHighlightCampusExpert	校園專家
+profileHighlightDeveloperProgram	Developer Program 成員
+profileHighlightGitHubStar	GitHub 之星
+profileSendEmail	傳送郵件
 profileTabActivity	動態
 profileTabFollowers	關注者
 profileTabFollowing	關注中
 profileTabRepos	倉庫
 profileTabStarred	已星標
+profileWebsiteLabel	網站
 providerGitHub	GitHub
 providerLocal	本地
 providerOthers	其他

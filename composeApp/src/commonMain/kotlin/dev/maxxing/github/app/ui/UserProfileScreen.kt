@@ -46,19 +46,30 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.composables.icons.lucide.Activity
 import com.composables.icons.lucide.ArrowLeft
 import com.composables.icons.lucide.Building2
+import com.composables.icons.lucide.Code
 import com.composables.icons.lucide.ExternalLink
+import com.composables.icons.lucide.Facebook
 import com.composables.icons.lucide.FileCode
 import com.composables.icons.lucide.Folder
+import com.composables.icons.lucide.Globe
+import com.composables.icons.lucide.GraduationCap
 import com.composables.icons.lucide.Link2
+import com.composables.icons.lucide.Linkedin
 import com.composables.icons.lucide.Lucide
+import com.composables.icons.lucide.Mail
 import com.composables.icons.lucide.MapPin
 import com.composables.icons.lucide.RefreshCw
+import com.composables.icons.lucide.Star
+import com.composables.icons.lucide.Twitter
 import com.composables.icons.lucide.UserCheck
 import com.composables.icons.lucide.Users
 import dev.maxxing.github.app.AppContainer
@@ -109,6 +120,137 @@ internal fun formatLocalizedProfileTabLabel(
     ProfileTab.FOLLOWING -> "${tab.localizedLabel(strings)} (${profile.followingCount})"
     ProfileTab.STARRED, ProfileTab.ACTIVITY -> tab.localizedLabel(strings)
 }
+
+internal enum class ProfileHighlightKind {
+    DEVELOPER_PROGRAM,
+    CAMPUS_EXPERT,
+    GITHUB_STAR
+}
+
+internal data class ProfileHighlight(
+    val kind: ProfileHighlightKind,
+    val label: String
+)
+
+internal data class ProfileSocialLink(
+    val provider: String,
+    val providerLabel: String,
+    val label: String,
+    val url: String,
+    val accessibilityLabel: String
+)
+
+internal fun socialProviderLabel(provider: String): String {
+    val normalized = provider.trim().uppercase()
+    return when (normalized) {
+        "TWITTER" -> "X"
+        "FACEBOOK" -> "Facebook"
+        "LINKEDIN" -> "LinkedIn"
+        "BLUESKY" -> "Bluesky"
+        "MASTODON" -> "Mastodon"
+        "INSTAGRAM" -> "Instagram"
+        "YOUTUBE" -> "YouTube"
+        else -> normalized
+            .split('_', '-', ' ')
+            .filter { it.isNotBlank() }
+            .joinToString(" ") { word ->
+                word.lowercase().replaceFirstChar { ch -> ch.uppercase() }
+            }
+    }
+}
+
+private fun normalizedSocialUrl(url: String): String = url.trim().trimEnd('/').lowercase()
+
+private fun socialAccessibilityLabel(providerLabel: String, label: String): String =
+    if (providerLabel.isBlank() || label.equals(providerLabel, ignoreCase = true)) {
+        label
+    } else {
+        "$providerLabel: $label"
+    }
+
+/**
+ * Maps API-backed social accounts to display rows, deduplicating by URL and synthesizing an X row from
+ * the legacy `twitterUsername` field when the account list has no TWITTER entry.
+ */
+internal fun profileSocialLinks(profile: UserProfile): List<ProfileSocialLink> {
+    val links = mutableListOf<ProfileSocialLink>()
+    val seenUrls = mutableSetOf<String>()
+    var hasTwitterAccount = false
+    for (account in profile.socialAccounts) {
+        val url = account.url.trim()
+        if (url.isEmpty()) continue
+        val provider = account.provider.trim().uppercase()
+        if (provider == "TWITTER") hasTwitterAccount = true
+        if (!seenUrls.add(normalizedSocialUrl(url))) continue
+        val providerLabel = socialProviderLabel(account.provider).ifBlank { account.provider.trim() }
+        val label = account.displayName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: providerLabel.takeIf { it.isNotBlank() }
+            ?: url
+        links += ProfileSocialLink(
+            provider = provider,
+            providerLabel = providerLabel,
+            label = label,
+            url = url,
+            accessibilityLabel = socialAccessibilityLabel(providerLabel, label)
+        )
+    }
+    val twitterHandle = profile.twitterUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+    if (!hasTwitterAccount && twitterHandle != null) {
+        val url = "https://x.com/$twitterHandle"
+        if (seenUrls.add(normalizedSocialUrl(url))) {
+            val providerLabel = socialProviderLabel("TWITTER")
+            val label = "@$twitterHandle"
+            links += ProfileSocialLink(
+                provider = "TWITTER",
+                providerLabel = providerLabel,
+                label = label,
+                url = url,
+                accessibilityLabel = socialAccessibilityLabel(providerLabel, label)
+            )
+        }
+    }
+    return links
+}
+
+internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<ProfileHighlight> = buildList {
+    if (profile.isDeveloperProgramMember) {
+        add(ProfileHighlight(ProfileHighlightKind.DEVELOPER_PROGRAM, strings.profileHighlightDeveloperProgram))
+    }
+    if (profile.isCampusExpert) {
+        add(ProfileHighlight(ProfileHighlightKind.CAMPUS_EXPERT, strings.profileHighlightCampusExpert))
+    }
+    if (profile.isGitHubStar) {
+        add(ProfileHighlight(ProfileHighlightKind.GITHUB_STAR, strings.profileHighlightGitHubStar))
+    }
+}
+
+internal fun profileFollowerSummaryParts(profile: UserProfile, strings: AppStrings): Pair<String, String> =
+    strings.profileFollowersCount(profile.followersCount) to strings.profileFollowingCount(profile.followingCount)
+
+internal fun profileFollowerSummary(profile: UserProfile, strings: AppStrings): String =
+    profileFollowerSummaryParts(profile, strings).let { (followers, following) -> "$followers · $following" }
+
+internal fun profileMailtoUri(email: String?): String? {
+    val trimmed = email?.trim().orEmpty()
+    if (trimmed.isEmpty() || trimmed.length > 320) return null
+    if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
+    if (!trimmed.contains('@') || trimmed.startsWith("@") || trimmed.endsWith("@")) return null
+    return "mailto:$trimmed"
+}
+
+internal fun profileWebsiteUrl(blogUrl: String): String {
+    val trimmed = blogUrl.trim()
+    return if (trimmed.startsWith("http")) trimmed else "https://$trimmed"
+}
+
+private fun socialProviderIcon(provider: String): androidx.compose.ui.graphics.vector.ImageVector =
+    when (provider.trim().uppercase()) {
+        "TWITTER" -> Lucide.Twitter
+        "FACEBOOK" -> Lucide.Facebook
+        "LINKEDIN" -> Lucide.Linkedin
+        "BLUESKY", "MASTODON" -> Lucide.Globe
+        else -> Lucide.Link2
+    }
 
 @OptIn(
     ExperimentalMaterial3Api::class,
@@ -163,6 +305,7 @@ fun UserProfileScreen(
     var errorMsg by remember(login) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val strings = appStrings()
+    val uriHandler = LocalUriHandler.current
 
     fun loadProfile(forceRefresh: Boolean = false) {
         val reqSeq = profileRequestGuard.next()
@@ -378,6 +521,40 @@ fun UserProfileScreen(
                                         Text(p.bio!!, style = MaterialTheme.typography.bodyMedium)
                                     }
 
+                                    if (!p.isOrganization) {
+                                        val followerParts = profileFollowerSummaryParts(p, strings)
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            Text(
+                                                text = followerParts.first,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clickable(onClickLabel = strings.profileTabFollowers) {
+                                                        activeTab = ProfileTab.FOLLOWERS
+                                                    }
+                                                    .padding(vertical = 2.dp)
+                                            )
+                                            Text(
+                                                text = "·",
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                            Text(
+                                                text = followerParts.second,
+                                                style = MaterialTheme.typography.labelLarge,
+                                                color = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier
+                                                    .clickable(onClickLabel = strings.profileTabFollowing) {
+                                                        activeTab = ProfileTab.FOLLOWING
+                                                    }
+                                                    .padding(vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+
                                     FlowRow(
                                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                                         verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -389,16 +566,115 @@ fun UserProfileScreen(
                                             MetaRow(Lucide.MapPin, loc)
                                         }
                                         p.blogUrl?.takeIf { it.isNotBlank() }?.let { blog ->
+                                            val url = profileWebsiteUrl(blog)
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier.clickable {
-                                                    val url = if (blog.startsWith("http")) blog else "https://$blog"
-                                                    openUrlInBrowser(url)
-                                                }
+                                                modifier = Modifier
+                                                    .semantics {
+                                                        contentDescription = "${strings.profileWebsiteLabel}: $blog"
+                                                    }
+                                                    .clickable(onClickLabel = strings.openInBrowser) {
+                                                        openUrlInBrowser(url)
+                                                    }
                                             ) {
                                                 Icon(Lucide.Link2, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
                                                 Spacer(Modifier.width(4.dp))
                                                 Text(blog, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                            }
+                                        }
+                                        if (!p.isOrganization) {
+                                            p.email?.takeIf { it.isNotBlank() }?.let { email ->
+                                                val mailto = profileMailtoUri(email)
+                                                val rowModifier = if (mailto != null) {
+                                                    Modifier
+                                                        .semantics {
+                                                            contentDescription = "${strings.profileEmailLabel}: $email"
+                                                        }
+                                                        .clickable(onClickLabel = strings.profileSendEmail) {
+                                                            uriHandler.openUri(mailto)
+                                                        }
+                                                } else {
+                                                    Modifier
+                                                }
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = rowModifier
+                                                ) {
+                                                    Icon(Lucide.Mail, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                                    Text(email, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    if (!p.isOrganization) {
+                                        val socialLinks = remember(p) { profileSocialLinks(p) }
+                                        if (socialLinks.isNotEmpty()) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                socialLinks.forEach { link ->
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .semantics {
+                                                                contentDescription = link.accessibilityLabel
+                                                            }
+                                                            .clickable(onClickLabel = strings.openInBrowser) {
+                                                                openUrlInBrowser(link.url)
+                                                            }
+                                                            .padding(vertical = 2.dp)
+                                                    ) {
+                                                        Icon(
+                                                            socialProviderIcon(link.provider),
+                                                            contentDescription = null,
+                                                            modifier = Modifier.size(14.dp),
+                                                            tint = MaterialTheme.colorScheme.primary
+                                                        )
+                                                        Text(
+                                                            text = link.label,
+                                                            style = MaterialTheme.typography.labelLarge,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        val highlights = remember(p, strings) { profileHighlights(p, strings) }
+                                        if (highlights.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                highlights.forEach { highlight ->
+                                                    val (containerColor, contentColor, icon) = when (highlight.kind) {
+                                                        ProfileHighlightKind.DEVELOPER_PROGRAM -> Triple(
+                                                            MaterialTheme.colorScheme.secondaryContainer,
+                                                            MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            Lucide.Code
+                                                        )
+                                                        ProfileHighlightKind.CAMPUS_EXPERT -> Triple(
+                                                            MaterialTheme.colorScheme.tertiaryContainer,
+                                                            MaterialTheme.colorScheme.onTertiaryContainer,
+                                                            Lucide.GraduationCap
+                                                        )
+                                                        ProfileHighlightKind.GITHUB_STAR -> Triple(
+                                                            MaterialTheme.colorScheme.primaryContainer,
+                                                            MaterialTheme.colorScheme.onPrimaryContainer,
+                                                            Lucide.Star
+                                                        )
+                                                    }
+                                                    ExpressiveStatusPill(
+                                                        label = highlight.label,
+                                                        containerColor = containerColor,
+                                                        contentColor = contentColor,
+                                                        icon = icon
+                                                    )
+                                                }
                                             }
                                         }
                                     }

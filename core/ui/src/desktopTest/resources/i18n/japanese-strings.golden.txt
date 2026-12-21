@@ -766,11 +766,19 @@ primaryFontDesc	英数字や記号の表示に優先して使われます
 primaryFontLabel	メインフォント
 privateBadge	非公開
 privateRepo	非公開リポジトリ
+profileEmailLabel	メール
+profileFollowersCount	フォロワー 7301
+profileFollowingCount	フォロー中 7301
+profileHighlightCampusExpert	キャンパスエキスパート
+profileHighlightDeveloperProgram	Developer Program メンバー
+profileHighlightGitHubStar	GitHub スター
+profileSendEmail	メールを送信
 profileTabActivity	アクティビティ
 profileTabFollowers	フォロワー
 profileTabFollowing	フォロー中
 profileTabRepos	リポジトリ
 profileTabStarred	スター済み
+profileWebsiteLabel	ウェブサイト
 providerGitHub	GitHub
 providerLocal	ローカル
 providerOthers	その他

@@ -1800,7 +1800,13 @@ class GitHubRepository(
         forceRefresh = forceRefresh
     ) {
         when (activeProviderType()) {
-            ProviderType.GITHUB -> restService.fetchUserProfileRest(login)
+            ProviderType.GITHUB -> try {
+                graphQlService.fetchUserProfile(login)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                restService.fetchUserProfileRest(login)
+            }
             ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserProfile(activeForgejoApiBaseUrl(), login)
             ProviderType.LOCAL -> UserProfile(login = login)
         }

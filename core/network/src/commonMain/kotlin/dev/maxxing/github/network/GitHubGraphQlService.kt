@@ -32,7 +32,9 @@ import dev.maxxing.github.model.RepoPage
 import dev.maxxing.github.model.RepoParentSummary
 import dev.maxxing.github.model.RepoSummary
 import dev.maxxing.github.model.ReviewEvent
+import dev.maxxing.github.model.SocialAccount
 import dev.maxxing.github.model.TimelineEvent
+import dev.maxxing.github.model.UserProfile
 import dev.maxxing.github.model.UserSummary
 import dev.maxxing.github.model.ViewerProfile
 import io.ktor.client.HttpClient
@@ -155,6 +157,125 @@ class GitHubGraphQlService(
             publicReposCount = v.obj("repositories")?.int("totalCount") ?: 0,
             htmlUrl = v.str("url") ?: ""
         )
+    }
+
+    suspend fun fetchUserProfile(login: String): UserProfile {
+        val cleanLogin = login.trim().removePrefix("@")
+        val data = execute(
+            query = """
+                query(${'$'}login: String!) {
+                  user(login: ${'$'}login) {
+                    ...UserProfileFields
+                  }
+                  organization(login: ${'$'}login) {
+                    ...OrganizationProfileFields
+                  }
+                }
+
+                fragment UserProfileFields on User {
+                  login
+                  name
+                  avatarUrl
+                  bio
+                  company
+                  location
+                  websiteUrl
+                  twitterUsername
+                  email
+                  createdAt
+                  url
+                  viewerIsFollowing
+                  isDeveloperProgramMember
+                  isCampusExpert
+                  isGitHubStar
+                  followers { totalCount }
+                  following { totalCount }
+                  repositories(ownerAffiliations: OWNER, privacy: PUBLIC) { totalCount }
+                  gists(privacy: PUBLIC) { totalCount }
+                  socialAccounts(first: 20) {
+                    nodes {
+                      provider
+                      url
+                      displayName
+                    }
+                  }
+                }
+
+                fragment OrganizationProfileFields on Organization {
+                  login
+                  name
+                  avatarUrl
+                  description
+                  email
+                  location
+                  websiteUrl
+                  createdAt
+                  url
+                  repositories(privacy: PUBLIC) { totalCount }
+                }
+            """.trimIndent(),
+            variables = mapOf("login" to cleanLogin)
+        )
+        data.obj("user")?.takeIf { it.str("login") != null }?.let { u ->
+            val socialAccounts = u.obj("socialAccounts")
+                ?.arr("nodes")
+                ?.mapNotNull { element ->
+                    val node = element as? JsonObject ?: return@mapNotNull null
+                    val provider = node.str("provider")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    val url = node.str("url")?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    SocialAccount(
+                        provider = provider,
+                        url = url,
+                        displayName = node.str("displayName")?.takeIf { it.isNotBlank() }
+                    )
+                }
+                .orEmpty()
+            return UserProfile(
+                login = u.str("login") ?: cleanLogin,
+                name = u.str("name")?.takeIf { it.isNotBlank() },
+                avatarUrl = u.str("avatarUrl") ?: "",
+                bio = u.str("bio")?.takeIf { it.isNotBlank() },
+                company = u.str("company")?.takeIf { it.isNotBlank() },
+                location = u.str("location")?.takeIf { it.isNotBlank() },
+                blogUrl = u.str("websiteUrl")?.takeIf { it.isNotBlank() },
+                twitterUsername = u.str("twitterUsername")?.takeIf { it.isNotBlank() },
+                email = u.str("email")?.takeIf { it.isNotBlank() },
+                followersCount = u.obj("followers")?.int("totalCount") ?: 0,
+                followingCount = u.obj("following")?.int("totalCount") ?: 0,
+                publicReposCount = u.obj("repositories")?.int("totalCount") ?: 0,
+                publicGistsCount = u.obj("gists")?.int("totalCount") ?: 0,
+                isOrganization = false,
+                viewerIsFollowing = u.bool("viewerIsFollowing") ?: false,
+                createdAt = u.str("createdAt") ?: "",
+                htmlUrl = u.str("url") ?: "",
+                socialAccounts = socialAccounts,
+                isDeveloperProgramMember = u.bool("isDeveloperProgramMember") ?: false,
+                isCampusExpert = u.bool("isCampusExpert") ?: false,
+                isGitHubStar = u.bool("isGitHubStar") ?: false
+            )
+        }
+        data.obj("organization")?.takeIf { it.str("login") != null }?.let { o ->
+            return UserProfile(
+                login = o.str("login") ?: cleanLogin,
+                name = o.str("name")?.takeIf { it.isNotBlank() },
+                avatarUrl = o.str("avatarUrl") ?: "",
+                bio = o.str("description")?.takeIf { it.isNotBlank() },
+                company = null,
+                location = o.str("location")?.takeIf { it.isNotBlank() },
+                blogUrl = o.str("websiteUrl")?.takeIf { it.isNotBlank() },
+                twitterUsername = null,
+                email = o.str("email")?.takeIf { it.isNotBlank() },
+                followersCount = 0,
+                followingCount = 0,
+                publicReposCount = o.obj("repositories")?.int("totalCount") ?: 0,
+                publicGistsCount = 0,
+                isOrganization = true,
+                viewerIsFollowing = false,
+                createdAt = o.str("createdAt") ?: "",
+                htmlUrl = o.str("url") ?: ""
+            )
+        }
+        throw GitHubApiException(404, "Failed to load user @$cleanLogin (not found)", isSyntheticStatus = true)
     }
 
     suspend fun fetchIssuesAndPulls(

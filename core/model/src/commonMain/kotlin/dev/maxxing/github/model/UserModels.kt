@@ -31,6 +31,13 @@ data class OrganizationSummary(
 )
 
 @Serializable
+data class SocialAccount(
+    val provider: String,
+    val url: String,
+    val displayName: String? = null
+)
+
+@Serializable
 data class UserProfile(
     val login: String,
     val name: String? = null,
@@ -48,5 +55,9 @@ data class UserProfile(
     val isOrganization: Boolean = false,
     val viewerIsFollowing: Boolean = false,
     val createdAt: String = "",
-    val htmlUrl: String = ""
+    val htmlUrl: String = "",
+    val socialAccounts: List<SocialAccount> = emptyList(),
+    val isDeveloperProgramMember: Boolean = false,
+    val isCampusExpert: Boolean = false,
+    val isGitHubStar: Boolean = false
 )
