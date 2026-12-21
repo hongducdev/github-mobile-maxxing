@@ -10,6 +10,7 @@ import dev.maxxing.github.ui.i18n.SimplifiedChineseStrings
 import dev.maxxing.github.ui.i18n.TraditionalChineseStrings
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -306,6 +307,14 @@ class ProfileDetailsHelpersTest {
             "x2",
             achievementAccessibilityLabel(Achievement("   ", "x2", image))
         )
+    }
+
+    @Test
+    fun followButtonOnlyShowsForOtherUsers() {
+        assertTrue(shouldShowProfileFollowButton(baseProfile, isSelf = false))
+        assertFalse(shouldShowProfileFollowButton(baseProfile, isSelf = true))
+        assertFalse(shouldShowProfileFollowButton(baseProfile.copy(isOrganization = true), isSelf = false))
+        assertFalse(shouldShowProfileFollowButton(baseProfile.copy(isOrganization = true), isSelf = true))
     }
 
     @Test

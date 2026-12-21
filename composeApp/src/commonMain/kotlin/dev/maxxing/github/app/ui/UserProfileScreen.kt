@@ -315,6 +315,9 @@ internal fun visibleProfileAchievements(profile: UserProfile): List<Achievement>
     return profile.achievements.filter { it.title.isNotBlank() && it.imageUrl.isNotBlank() }
 }
 
+internal fun shouldShowProfileFollowButton(profile: UserProfile, isSelf: Boolean): Boolean =
+    !isSelf && !profile.isOrganization
+
 private fun socialProviderIcon(provider: String): androidx.compose.ui.graphics.vector.ImageVector =
     when (provider.trim().uppercase()) {
         "TWITTER" -> Lucide.Twitter
@@ -552,7 +555,8 @@ fun UserProfileScreen(
                                                     text = p.name ?: "@${p.login}",
                                                     style = MaterialTheme.typography.titleLarge,
                                                     maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier.weight(1f, fill = false)
                                                 )
                                                 if (p.isOrganization) {
                                                     ExpressiveStatusPill(
@@ -566,25 +570,6 @@ fun UserProfileScreen(
                                                 text = "@${p.login}",
                                                 style = MaterialTheme.typography.bodyMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (!isSelf && !p.isOrganization) {
-                                            FollowActionButton(
-                                                isFollowing = isFollowing,
-                                                onClick = {
-                                                    val next = !isFollowing
-                                                    isFollowing = next
-                                                    scope.launch {
-                                                        container.repository.setFollowingUser(p.login, next)
-                                                            .onSuccess {
-                                                                onMessage(if (next) strings.followedUser(p.login) else strings.unfollowedUser(p.login))
-                                                            }
-                                                            .onFailure {
-                                                                isFollowing = !next
-                                                                onMessage(strings.errorMessage(it, strings.followUpdateFailed, strings.followScopeErrorHint))
-                                                            }
-                                                    }
-                                                }
                                             )
                                         }
                                     }
@@ -781,6 +766,27 @@ fun UserProfileScreen(
                                                 }
                                             }
                                         }
+                                    }
+
+                                    if (shouldShowProfileFollowButton(p, isSelf)) {
+                                        FollowActionButton(
+                                            isFollowing = isFollowing,
+                                            onClick = {
+                                                val next = !isFollowing
+                                                isFollowing = next
+                                                scope.launch {
+                                                    container.repository.setFollowingUser(p.login, next)
+                                                        .onSuccess {
+                                                            onMessage(if (next) strings.followedUser(p.login) else strings.unfollowedUser(p.login))
+                                                        }
+                                                        .onFailure {
+                                                            isFollowing = !next
+                                                            onMessage(strings.errorMessage(it, strings.followUpdateFailed, strings.followScopeErrorHint))
+                                                        }
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
                                 }
                             }
