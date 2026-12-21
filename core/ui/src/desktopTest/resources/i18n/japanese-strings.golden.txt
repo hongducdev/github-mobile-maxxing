@@ -1087,6 +1087,7 @@ signInWithGitHubButton	GitHub でサインイン
 signOut	サインアウト
 star	スター
 starred	スター済み
+starredFilterScanLimitReached	スター済みリポジトリのスキャンを検索上限で一時停止しました。
 starredGist	Gist にスターを付けました
 stars	スター
 startingApp	zqa1 を起動中...

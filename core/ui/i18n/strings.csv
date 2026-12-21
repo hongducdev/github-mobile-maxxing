@@ -247,6 +247,7 @@ noStarredRepos,,No starred repositories found.,スター済みのリポジトリ
 noReposFound,,No repositories found.,リポジトリが見つかりません。,未找到仓库。,未找到倉庫。
 filterReposPlaceholder,,Filter repositories...,リポジトリを絞り込み...,筛选仓库...,篩選倉庫...
 noFilteredRepos,String,"No repositories matched ""{0}"".",「{0}」に一致するリポジトリはありません。,没有与“{0}”匹配的仓库。,沒有與“{0}”匹配的倉庫。
+starredFilterScanLimitReached,,Paused scanning starred repositories at the search limit.,スター済みリポジトリのスキャンを検索上限で一時停止しました。,扫描星标仓库已达到搜索上限，已暂停。,掃描星標倉庫已達到搜尋上限，已暫停。
 failedLoadTrending,,Failed to load trending repositories,トレンドリポジトリの読み込みに失敗しました,加载热门仓库失败,載入熱門倉庫失敗
 failedLoadRepos,,Failed to load repositories,リポジトリの読み込みに失敗しました,加载仓库失败,載入倉庫失敗
 failedLoadStarredRepos,,Failed to load starred repositories,スター済みリポジトリの読み込みに失敗しました,加载星标仓库失败,載入星標倉庫失敗

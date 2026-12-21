@@ -1087,6 +1087,7 @@ signInWithGitHubButton	Sign in with GitHub
 signOut	Sign Out
 star	Star
 starred	Starred
+starredFilterScanLimitReached	Paused scanning starred repositories at the search limit.
 starredGist	Starred gist
 stars	Stars
 startingApp	Starting zqa1...

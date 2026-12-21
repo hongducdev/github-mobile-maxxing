@@ -1087,6 +1087,7 @@ signInWithGitHubButton	使用 GitHub 登入
 signOut	退出登入
 star	星標
 starred	已星標
+starredFilterScanLimitReached	掃描星標倉庫已達到搜尋上限，已暫停。
 starredGist	已給 Gist 加星標
 stars	星標
 startingApp	正在啟動 zqa1...

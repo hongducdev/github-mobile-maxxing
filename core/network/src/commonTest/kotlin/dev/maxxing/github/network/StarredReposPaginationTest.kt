@@ -16,6 +16,9 @@ import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
@@ -25,7 +28,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
+
+private class StarredRecordingPersistentCacheStore : PersistentCacheStore {
+    val entries = LinkedHashMap<String, String>()
+    override suspend fun read(key: String): String? = entries[key]
+    override suspend fun write(key: String, payload: String) {
+        entries[key] = payload
+    }
+    override suspend fun clearAll() {
+        entries.clear()
+    }
+}
 
 private class StarredPaginationTokenStore : TokenStore {
     var session: AuthSession? = AuthSession("tok_starred_pagination", userLogin = "octocat")
@@ -50,11 +65,20 @@ class StarredReposPaginationTest {
         }
     }
 
-    private suspend fun createRepository(engine: MockEngine): GitHubRepository {
+    private suspend fun createRepository(
+        engine: MockEngine,
+        diskCache: PersistentCacheStore = NoOpPersistentCacheStore,
+        diskPersistScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    ): GitHubRepository {
         val http = createClient(engine)
         val sessionManager = SessionManager(StarredPaginationTokenStore(), DeviceFlowClient(http))
         sessionManager.initialize()
-        return GitHubRepository(sessionManager = sessionManager, httpClient = http)
+        return GitHubRepository(
+            sessionManager = sessionManager,
+            httpClient = http,
+            diskCache = diskCache,
+            diskPersistScope = diskPersistScope
+        )
     }
 
     private fun graphQlStarredPageJson(
@@ -453,6 +477,334 @@ class StarredReposPaginationTest {
         assertEquals(listOf("octo/one", "octo/two"), resumed.map { it.fullName })
         assertFalse(repo.hasMoreStarredRepositories())
         assertEquals(listOf(null, "cursor_1", "cursor_1"), requestedCursors)
+    }
+
+    @Test
+    fun repositorySetStarredDuringInFlightAppendResetsPaginationAndCaches() = runTest {
+        val appendStarted = CompletableDeferred<Unit>()
+        val appendGate = CompletableDeferred<Unit>()
+        val requestedCursors = mutableListOf<String?>()
+        var starCalls = 0
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/user/starred/octo/one" -> {
+                    starCalls++
+                    respond(content = "", status = HttpStatusCode.NoContent)
+                }
+                "/graphql" -> {
+                    val after = graphQlAfter(request)
+                    requestedCursors += after
+                    when (after) {
+                        null -> respond(
+                            content = graphQlStarredPageJson("octo/one", hasNextPage = true, endCursor = "cursor_1"),
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "application/json")
+                        )
+                        "cursor_1" -> {
+                            appendStarted.complete(Unit)
+                            appendGate.await()
+                            respond(
+                                content = graphQlStarredPageJson("octo/stale", hasNextPage = true, endCursor = "cursor_2"),
+                                status = HttpStatusCode.OK,
+                                headers = headersOf(HttpHeaders.ContentType, "application/json")
+                            )
+                        }
+                        else -> error("Unexpected cursor: $after")
+                    }
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val store = StarredRecordingPersistentCacheStore()
+        val repo = createRepository(
+            engine = engine,
+            diskCache = store,
+            diskPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+
+        repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+        val appendJob = async { repo.loadMoreStarredRepositories() }
+        appendStarted.await()
+
+        repo.setStarred("octo", "one", starred = false).getOrThrow()
+        assertEquals(1, starCalls)
+        assertNull(repo.peekStarredRepositories())
+        assertFalse(repo.hasMoreStarredRepositories())
+
+        appendGate.complete(Unit)
+        val staleAppend = appendJob.await().getOrThrow()
+        assertTrue(staleAppend.isEmpty(), "a stale append must not resurrect invalidated cache")
+        assertNull(repo.peekStarredRepositories())
+        assertFalse(repo.hasMoreStarredRepositories())
+        assertEquals(listOf(null, "cursor_1"), requestedCursors)
+        assertTrue(
+            store.entries.values.none { it.contains("octo/stale") },
+            "stale page two must not overwrite the disk cache after invalidation"
+        )
+
+        val afterInvalidation = repo.loadMoreStarredRepositories().getOrThrow()
+        assertTrue(afterInvalidation.isEmpty())
+        assertEquals(listOf(null, "cursor_1"), requestedCursors, "reset pagination must not fetch another page")
+    }
+
+    @Test
+    fun repositorySetStarredDuringInFlightRefreshDropsStaleRefresh() = runTest {
+        val refreshStarted = CompletableDeferred<Unit>()
+        val refreshGate = CompletableDeferred<Unit>()
+        var firstPageRequests = 0
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/user/starred/octo/one" -> respond(content = "", status = HttpStatusCode.NoContent)
+                "/graphql" -> {
+                    val after = graphQlAfter(request)
+                    if (after == null) {
+                        firstPageRequests++
+                        if (firstPageRequests == 1) {
+                            respond(
+                                content = graphQlStarredPageJson("octo/one", hasNextPage = true, endCursor = "cursor_1"),
+                                status = HttpStatusCode.OK,
+                                headers = headersOf(HttpHeaders.ContentType, "application/json")
+                            )
+                        } else {
+                            refreshStarted.complete(Unit)
+                            refreshGate.await()
+                            respond(
+                                content = graphQlStarredPageJson("octo/stale", hasNextPage = true, endCursor = "cursor_stale"),
+                                status = HttpStatusCode.OK,
+                                headers = headersOf(HttpHeaders.ContentType, "application/json")
+                            )
+                        }
+                    } else {
+                        error("Unexpected cursor: $after")
+                    }
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val store = StarredRecordingPersistentCacheStore()
+        val repo = createRepository(
+            engine = engine,
+            diskCache = store,
+            diskPersistScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        )
+
+        repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+        val refreshJob = async { repo.getStarredRepositories(forceRefresh = true) }
+        refreshStarted.await()
+
+        repo.setStarred("octo", "one", starred = false).getOrThrow()
+        assertNull(repo.peekStarredRepositories())
+        assertFalse(repo.hasMoreStarredRepositories())
+
+        refreshGate.complete(Unit)
+        val staleRefresh = refreshJob.await().getOrThrow()
+        assertTrue(staleRefresh.isEmpty())
+        assertNull(repo.peekStarredRepositories())
+        assertFalse(repo.hasMoreStarredRepositories())
+        assertTrue(store.entries.values.none { it.contains("octo/stale") })
+    }
+
+    @Test
+    fun repositoryCancelledContendedRefreshCleansUpInFlightState() = runTest {
+        val hangStarted = CompletableDeferred<Unit>()
+        val hangGate = CompletableDeferred<Unit>()
+        val requestedCursors = mutableListOf<String?>()
+        var firstPageRequests = 0
+        val engine = MockEngine { request ->
+            val after = graphQlAfter(request)
+            requestedCursors += after
+            when {
+                after == null && firstPageRequests++ == 0 -> respond(
+                    content = graphQlStarredPageJson("octo/one", hasNextPage = true, endCursor = "cursor_1"),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                after == null -> {
+                    hangStarted.complete(Unit)
+                    hangGate.await()
+                    respond(
+                        content = graphQlStarredPageJson("octo/hung", hasNextPage = false, endCursor = null),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+                after == "cursor_1" -> respond(
+                    content = graphQlStarredPageJson("octo/two", hasNextPage = false, endCursor = null),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> error("Unexpected cursor: $after")
+            }
+        }
+        val repo = createRepository(engine)
+        repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+        assertTrue(repo.hasMoreStarredRepositories())
+
+        val refreshJob = launch { repo.getStarredRepositories(forceRefresh = true) }
+        hangStarted.await()
+
+        repo.viewerStarredMutex.lock()
+        try {
+            refreshJob.cancel()
+            testScheduler.runCurrent()
+            assertFalse(
+                refreshJob.isCompleted,
+                "refresh cleanup must wait for the contended mutex instead of dropping cleanup on cancellation"
+            )
+        } finally {
+            repo.viewerStarredMutex.unlock()
+        }
+        refreshJob.join()
+        assertTrue(refreshJob.isCancelled)
+
+        val resumed = repo.loadMoreStarredRepositories().getOrThrow()
+        assertEquals(listOf("octo/one", "octo/two"), resumed.map { it.fullName })
+        assertFalse(repo.hasMoreStarredRepositories())
+        assertEquals(listOf(null, null, "cursor_1"), requestedCursors)
+    }
+
+    @Test
+    fun repositoryConcurrentLoadMoreRejectsDuplicateAppend() = runTest {
+        val appendStarted = CompletableDeferred<Unit>()
+        val appendGate = CompletableDeferred<Unit>()
+        var cursorOneRequests = 0
+        val engine = MockEngine { request ->
+            val after = graphQlAfter(request)
+            when (after) {
+                null -> respond(
+                    content = graphQlStarredPageJson("octo/one", hasNextPage = true, endCursor = "cursor_1"),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "cursor_1" -> {
+                    cursorOneRequests++
+                    appendStarted.complete(Unit)
+                    appendGate.await()
+                    respond(
+                        content = graphQlStarredPageJson("octo/two", hasNextPage = false, endCursor = null),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+                else -> error("Unexpected cursor: $after")
+            }
+        }
+        val repo = createRepository(engine)
+        repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+
+        val first = async { repo.loadMoreStarredRepositories() }
+        appendStarted.await()
+        val concurrent = repo.loadMoreStarredRepositories().getOrThrow()
+        assertEquals(listOf("octo/one"), concurrent.map { it.fullName })
+        assertEquals(1, cursorOneRequests, "concurrent loadMore must not issue a duplicate page request")
+
+        appendGate.complete(Unit)
+        val completed = first.await().getOrThrow()
+        assertEquals(listOf("octo/one", "octo/two"), completed.map { it.fullName })
+        assertFalse(repo.hasMoreStarredRepositories())
+        assertEquals(1, cursorOneRequests)
+    }
+
+    @Test
+    fun repositoryOutOfOrderRefreshCannotOverwriteNewerState() = runTest {
+        val firstRefreshStarted = CompletableDeferred<Unit>()
+        val firstRefreshGate = CompletableDeferred<Unit>()
+        val requestedCursors = mutableListOf<String?>()
+        var firstPageRequests = 0
+        val engine = MockEngine { request ->
+            val after = graphQlAfter(request)
+            requestedCursors += after
+            when (after) {
+                null -> {
+                    firstPageRequests++
+                    if (firstPageRequests == 1) {
+                        firstRefreshStarted.complete(Unit)
+                        firstRefreshGate.await()
+                        respond(
+                            content = graphQlStarredPageJson("octo/old", hasNextPage = true, endCursor = "cursor_old"),
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "application/json")
+                        )
+                    } else {
+                        respond(
+                            content = graphQlStarredPageJson("octo/new", hasNextPage = true, endCursor = "cursor_new"),
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "application/json")
+                        )
+                    }
+                }
+                "cursor_new" -> respond(
+                    content = graphQlStarredPageJson("octo/tail", hasNextPage = false, endCursor = null),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "cursor_old" -> error("older refresh must not rewind the cursor")
+                else -> error("Unexpected cursor: $after")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val staleRefreshJob = async { repo.getStarredRepositories(forceRefresh = true) }
+        firstRefreshStarted.await()
+        val fresh = repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+        assertEquals(listOf("octo/new"), fresh.map { it.fullName })
+        assertTrue(repo.hasMoreStarredRepositories())
+
+        firstRefreshGate.complete(Unit)
+        val stale = staleRefreshJob.await().getOrThrow()
+        assertEquals(listOf("octo/new"), stale.map { it.fullName })
+        assertEquals(listOf("octo/new"), repo.peekStarredRepositories()?.map { it.fullName })
+        assertTrue(repo.hasMoreStarredRepositories())
+
+        val nextPage = repo.loadMoreStarredRepositories().getOrThrow()
+        assertEquals(listOf("octo/new", "octo/tail"), nextPage.map { it.fullName })
+        assertFalse(repo.hasMoreStarredRepositories())
+        assertEquals(listOf(null, null, "cursor_new"), requestedCursors)
+    }
+
+    @Test
+    fun repositoryHasMoreStarredRepositoriesTracksCursorAndResets() = runTest {
+        var pageTwoAttempts = 0
+        val engine = MockEngine { request ->
+            when (graphQlAfter(request)) {
+                null -> respond(
+                    content = graphQlStarredPageJson("octo/one", hasNextPage = true, endCursor = "cursor_1"),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "cursor_1" -> {
+                    pageTwoAttempts++
+                    if (pageTwoAttempts == 1) {
+                        respond(
+                            content = """{"message":"offline"}""",
+                            status = HttpStatusCode.InternalServerError,
+                            headers = headersOf(HttpHeaders.ContentType, "application/json")
+                        )
+                    } else {
+                        respond(
+                            content = graphQlStarredPageJson("octo/two", hasNextPage = false, endCursor = null),
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "application/json")
+                        )
+                    }
+                }
+                else -> error("Unexpected cursor")
+            }
+        }
+        val repo = createRepository(engine)
+        assertFalse(repo.hasMoreStarredRepositories())
+
+        repo.getStarredRepositories(forceRefresh = true).getOrThrow()
+        assertTrue(repo.hasMoreStarredRepositories())
+
+        assertTrue(repo.loadMoreStarredRepositories().isFailure)
+        assertTrue(repo.hasMoreStarredRepositories(), "failed page keeps pagination cursor")
+
+        repo.loadMoreStarredRepositories().getOrThrow()
+        assertFalse(repo.hasMoreStarredRepositories(), "final page clears hasMore")
+
+        repo.clearMemoryCaches()
+        assertFalse(repo.hasMoreStarredRepositories())
     }
 
     @Test
