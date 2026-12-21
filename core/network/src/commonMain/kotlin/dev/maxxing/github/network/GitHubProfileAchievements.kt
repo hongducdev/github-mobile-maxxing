@@ -42,7 +42,6 @@ private val HTML_ENTITY_REGEX = Regex("""&(?:#([0-9]{1,7})|#[xX]([0-9A-Fa-f]{1,6
 private val HIGHLIGHTS_HEADING_REGEX = Regex("""<h2\b[^>]*>\s*Highlights\s*</h2>""", RegexOption.IGNORE_CASE)
 private val ANY_H2_START_REGEX = Regex("""<h2\b""", RegexOption.IGNORE_CASE)
 private val HTML_CONTAINER_TAG_REGEX = Regex("""<(/?)(article|div)\b[^>]*>""", RegexOption.IGNORE_CASE)
-private val MARKDOWN_BODY_CLASS_REGEX = Regex("""\bmarkdown-body\b""", RegexOption.IGNORE_CASE)
 private val HIGHLIGHT_LABEL_TITLE_REGEX = Regex(
     """title\s*=\s*(?:"Label:\s*([^"]+)"|'Label:\s*([^']+)')""",
     RegexOption.IGNORE_CASE
@@ -250,19 +249,20 @@ private fun parseFallbackHighlightTitles(html: String, afterHeading: Int): List<
 }
 
 private fun isInsideMarkdownBody(html: String, index: Int): Boolean {
-    val openContainers = ArrayDeque<Boolean>()
+    val openContainers = ArrayDeque<Pair<String, Boolean>>()
     for (match in HTML_CONTAINER_TAG_REGEX.findAll(html)) {
         if (match.range.first >= index) break
         if (match.value.endsWith("/>")) continue
+        val tagName = match.groupValues[2].lowercase()
         if (match.groupValues[1].isEmpty()) {
             val attributes = parseHtmlAttributes(match.value)
-            val isMarkdown = MARKDOWN_BODY_CLASS_REGEX.containsMatchIn(attributes["class"].orEmpty())
-            openContainers.addLast(isMarkdown)
-        } else if (openContainers.isNotEmpty()) {
+            val isMarkdown = hasClassToken(attributes["class"].orEmpty(), "markdown-body")
+            openContainers.addLast(tagName to isMarkdown)
+        } else if (openContainers.lastOrNull()?.first == tagName) {
             openContainers.removeLast()
         }
     }
-    return openContainers.any { it }
+    return openContainers.any { it.second }
 }
 
 private fun extractHighlightLabel(content: String): String? {

@@ -454,6 +454,7 @@ class ProfileAchievementsTest {
         val nestedMarkdownBodyReadme = """
             <main>
               <div class="markdown-body entry-content">
+                <div class="readme-block">Closed README block</div>
                 <div class="inner-wrapper">
                   <div class="code-block">
                     <h2>Highlights</h2>
@@ -476,19 +477,51 @@ class ProfileAchievementsTest {
             parseProfileHighlights(nestedMarkdownBodyReadme)
         )
 
-        val readmeOnlyWithNestedDivs = """
-            <article class="markdown-body entry-content">
+        val readmeOnlyWithClosedInnerDiv = """
+            <div class="markdown-body entry-content">
               <div class="wrapper">
-                <div class="inner">
-                  <h2>Highlights</h2>
-                  <ul class="list-style-none">
-                    <li><span title="Label: Pro">Pro</span></li>
-                  </ul>
-                </div>
+                <div class="closed-inner">Closed inner block</div>
+                <h2>Highlights</h2>
+                <ul class="list-style-none">
+                  <li><span title="Label: Pro">Pro</span></li>
+                </ul>
               </div>
-            </article>
+            </div>
         """.trimIndent()
-        assertTrue(parseProfileHighlights(readmeOnlyWithNestedDivs).isEmpty())
+        assertTrue(parseProfileHighlights(readmeOnlyWithClosedInnerDiv).isEmpty())
+
+        val selfClosingContainerBeforeSidebar = """
+            <div class="markdown-body entry-content">
+              <div class="decorative-spacer" />
+              <h2>Highlights</h2>
+              <ul class="list-style-none">
+                <li><span title="Label: Pro">Pro</span></li>
+              </ul>
+            </div>
+            <aside class="sidebar">
+              <h2>Highlights</h2>
+              <ul class="list-style-none">
+                <li><span title="Label: GitHub Star">GitHub Star</span></li>
+              </ul>
+            </aside>
+        """.trimIndent()
+        assertEquals(
+            listOf(ProfileHighlightBadge("github_star", "GitHub Star")),
+            parseProfileHighlights(selfClosingContainerBeforeSidebar)
+        )
+
+        val markdownBodyLikeComponentClass = """
+            <div class="markdown-body-container">
+              <h2>Highlights</h2>
+              <ul class="list-style-none">
+                <li><span title="Label: Pro">Pro</span></li>
+              </ul>
+            </div>
+        """.trimIndent()
+        assertEquals(
+            listOf(ProfileHighlightBadge("pro", "Pro")),
+            parseProfileHighlights(markdownBodyLikeComponentClass)
+        )
     }
 
     @Test
