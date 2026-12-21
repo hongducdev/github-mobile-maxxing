@@ -1,5 +1,7 @@
 package dev.maxxing.github.app.ui
 
+import dev.maxxing.github.model.Achievement
+import dev.maxxing.github.model.ProfileHighlightBadge
 import dev.maxxing.github.model.SocialAccount
 import dev.maxxing.github.model.UserProfile
 import dev.maxxing.github.ui.i18n.EnglishStrings
@@ -148,6 +150,60 @@ class ProfileDetailsHelpersTest {
     }
 
     @Test
+    fun htmlHighlightsMergeWithFlagsAndDeduplicateByCanonicalKey() {
+        val profile = baseProfile.copy(
+            isDeveloperProgramMember = true,
+            isGitHubStar = true,
+            highlightBadges = listOf(
+                ProfileHighlightBadge("developer_program_member", "Developer Program Member"),
+                ProfileHighlightBadge("github_star", "GitHub Star"),
+                ProfileHighlightBadge("pro", "Pro"),
+                ProfileHighlightBadge("security_bug_bounty_hunter", "Security Bug Bounty Hunter"),
+                ProfileHighlightBadge("", "Pro"),
+                ProfileHighlightBadge("security_bug_bounty_hunter", "Security Bug Bounty Hunter")
+            )
+        )
+
+        val highlights = profileHighlights(profile, EnglishStrings)
+
+        assertEquals(
+            listOf(
+                ProfileHighlight(ProfileHighlightKind.DEVELOPER_PROGRAM, "Developer Program Member"),
+                ProfileHighlight(ProfileHighlightKind.GITHUB_STAR, "GitHub Star"),
+                ProfileHighlight(ProfileHighlightKind.PRO, "Pro"),
+                ProfileHighlight(ProfileHighlightKind.HIGHLIGHT, "Security Bug Bounty Hunter")
+            ),
+            highlights
+        )
+        assertEquals("PRO", profileHighlightDisplayLabel(highlights[2]))
+        assertEquals("Pro", profileHighlightAccessibilityLabel(highlights[2]))
+        assertEquals("Security Bug Bounty Hunter", profileHighlightDisplayLabel(highlights[3]))
+        assertEquals("Security Bug Bounty Hunter", profileHighlightAccessibilityLabel(highlights[3]))
+    }
+
+    @Test
+    fun htmlOnlyHighlightsRenderWithoutGraphqlFlags() {
+        val profile = baseProfile.copy(
+            highlightBadges = listOf(
+                ProfileHighlightBadge("pro", "Pro"),
+                ProfileHighlightBadge("campus_expert", "GitHub Campus Expert"),
+                ProfileHighlightBadge("security_advisory_credit", "Security advisory credit")
+            )
+        )
+
+        val highlights = profileHighlights(profile, EnglishStrings)
+
+        assertEquals(
+            listOf(
+                ProfileHighlight(ProfileHighlightKind.PRO, "Pro"),
+                ProfileHighlight(ProfileHighlightKind.CAMPUS_EXPERT, "GitHub Campus Expert"),
+                ProfileHighlight(ProfileHighlightKind.HIGHLIGHT, "Security advisory credit")
+            ),
+            highlights
+        )
+    }
+
+    @Test
     fun followerSummaryMatchesWebStyleInAllFourLocales() {
         assertEquals(
             "71 followers · 63 following",
@@ -225,5 +281,50 @@ class ProfileDetailsHelpersTest {
         assertEquals("https://kernel.org", profileWebsiteUrl("kernel.org"))
         assertEquals("https://kernel.org", profileWebsiteUrl("  https://kernel.org "))
         assertEquals("http://kernel.org", profileWebsiteUrl("http://kernel.org"))
+    }
+
+    @Test
+    fun achievementAccessibilityLabelsIncludeNormalizedTier() {
+        val image = "https://github.githubassets.com/assets/quickdraw.png"
+        assertEquals(
+            "Quickdraw x3",
+            achievementAccessibilityLabel(Achievement("Quickdraw", "x3", image))
+        )
+        assertEquals(
+            "Quickdraw x2",
+            achievementAccessibilityLabel(Achievement("  Quickdraw  ", " X2 ", image))
+        )
+        assertEquals(
+            "Quickdraw",
+            achievementAccessibilityLabel(Achievement("Quickdraw", null, image))
+        )
+        assertEquals(
+            "Quickdraw",
+            achievementAccessibilityLabel(Achievement("Quickdraw", "   ", image))
+        )
+        assertEquals(
+            "x2",
+            achievementAccessibilityLabel(Achievement("   ", "x2", image))
+        )
+    }
+
+    @Test
+    fun visibleProfileAchievementsHideOrganizationsAndInvalidEntries() {
+        val valid = Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw.png")
+        val noImage = Achievement("Pull Shark", "x2", " ")
+        val noTitle = Achievement("  ", "x3", "https://github.githubassets.com/assets/pull-shark.png")
+
+        assertEquals(
+            listOf(valid),
+            visibleProfileAchievements(
+                baseProfile.copy(achievements = listOf(valid, noImage, noTitle))
+            )
+        )
+        assertTrue(
+            visibleProfileAchievements(
+                baseProfile.copy(isOrganization = true, achievements = listOf(valid))
+            ).isEmpty()
+        )
+        assertTrue(visibleProfileAchievements(baseProfile).isEmpty())
     }
 }

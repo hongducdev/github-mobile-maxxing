@@ -5,7 +5,9 @@ import dev.maxxing.github.auth.NotificationPreferences
 import dev.maxxing.github.auth.SessionManager
 import dev.maxxing.github.auth.ThemePreferences
 import dev.maxxing.github.auth.TokenStore
+import dev.maxxing.github.model.Achievement
 import dev.maxxing.github.model.AuthSession
+import dev.maxxing.github.model.ProfileHighlightBadge
 import dev.maxxing.github.model.SocialAccount
 import dev.maxxing.github.model.UserProfile
 import io.ktor.client.HttpClient
@@ -108,6 +110,28 @@ class UserProfileGraphQlTest {
                         headers = headersOf(HttpHeaders.ContentType, "application/json")
                     )
                 }
+                "/torvalds" -> {
+                    assertEquals("text/html", request.headers[HttpHeaders.Accept]?.substringBefore(','))
+                    respond(
+                        content = """
+                            <div class="achievements">
+                              <a href="/torvalds?achievement=quickdraw&amp;tab=achievements">
+                                <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                                     alt="Achievement: Quickdraw"
+                                     class="achievement-badge-sidebar" />
+                              </a>
+                              <a href="/torvalds?achievement=pull-shark&amp;tab=achievements">
+                                <img src="https://github.githubassets.com/assets/pull-shark-silver.png"
+                                     alt="Achievement: Pull Shark"
+                                     class="achievement-badge-sidebar" />
+                                <span class="Label achievement-tier-label">x3</span>
+                              </a>
+                            </div>
+                        """.trimIndent(),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "text/html")
+                    )
+                }
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
@@ -147,6 +171,13 @@ class UserProfileGraphQlTest {
             profile.socialAccounts.map { it.displayName }
         )
         assertEquals("https://bsky.app/profile/torvalds", profile.socialAccounts[3].url)
+        assertEquals(
+            listOf(
+                Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png"),
+                Achievement("Pull Shark", "x3", "https://github.githubassets.com/assets/pull-shark-silver.png")
+            ),
+            profile.achievements
+        )
     }
 
     @Test
@@ -228,6 +259,15 @@ class UserProfileGraphQlTest {
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
                 "/user/following/alice" -> respond("", HttpStatusCode.NoContent)
+                "/alice" -> respond(
+                    content = """
+                        <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                             alt="Achievement: Quickdraw"
+                             class="achievement-badge-sidebar" />
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
@@ -235,7 +275,10 @@ class UserProfileGraphQlTest {
 
         val profile = repo.getUserProfile("alice").getOrThrow()
 
-        assertEquals(listOf("/graphql", "/users/alice", "/user/following/alice"), paths)
+        assertEquals(
+            listOf("/alice", "/graphql", "/user/following/alice", "/users/alice"),
+            paths.sorted()
+        )
         assertEquals("alice", profile.login)
         assertEquals("Alice", profile.name)
         assertEquals("https://alice.dev", profile.blogUrl)
@@ -250,6 +293,10 @@ class UserProfileGraphQlTest {
         assertFalse(profile.isDeveloperProgramMember)
         assertFalse(profile.isCampusExpert)
         assertFalse(profile.isGitHubStar)
+        assertEquals(
+            listOf(Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")),
+            profile.achievements
+        )
     }
 
     @Test
@@ -269,6 +316,11 @@ class UserProfileGraphQlTest {
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
                 "/user/following/bob" -> respond("", HttpStatusCode.NotFound)
+                "/bob" -> respond(
+                    content = "<html><body>No badges</body></html>",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
@@ -276,12 +328,16 @@ class UserProfileGraphQlTest {
 
         val profile = repo.getUserProfile("bob").getOrThrow()
 
-        assertEquals(listOf("/graphql", "/users/bob", "/user/following/bob"), paths)
+        assertEquals(
+            listOf("/bob", "/graphql", "/user/following/bob", "/users/bob"),
+            paths.sorted()
+        )
         assertEquals("Bob", profile.name)
         assertEquals(2, profile.followersCount)
         assertEquals(1, profile.followingCount)
         assertFalse(profile.viewerIsFollowing)
         assertTrue(profile.socialAccounts.isEmpty())
+        assertTrue(profile.achievements.isEmpty())
     }
 
     @Test
@@ -316,6 +372,15 @@ class UserProfileGraphQlTest {
                     status = HttpStatusCode.OK,
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
+                "/JetBrains" -> respond(
+                    content = """
+                        <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                             alt="Achievement: Quickdraw"
+                             class="achievement-badge-sidebar" />
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
@@ -323,7 +388,10 @@ class UserProfileGraphQlTest {
 
         val profile = repo.getUserProfile("JetBrains").getOrThrow()
 
-        assertEquals(listOf("/graphql"), paths)
+        assertTrue("/graphql" in paths)
+        assertTrue(paths.all { it == "/graphql" || it == "/JetBrains" })
+        assertFalse("/users/JetBrains" in paths)
+        assertFalse("/user/following/JetBrains" in paths)
         assertEquals("JetBrains", profile.login)
         assertEquals("JetBrains", profile.name)
         assertTrue(profile.isOrganization)
@@ -336,6 +404,7 @@ class UserProfileGraphQlTest {
         assertFalse(profile.viewerIsFollowing)
         assertTrue(profile.socialAccounts.isEmpty())
         assertFalse(profile.isDeveloperProgramMember)
+        assertTrue(profile.achievements.isEmpty())
     }
 
     @Test
@@ -345,8 +414,16 @@ class UserProfileGraphQlTest {
             if (request.method == HttpMethod.Post && request.url.encodedPath == "/graphql") {
                 throw CancellationException("cancelled while loading profile")
             }
-            restCalled = true
-            error("Unexpected path: ${request.url.encodedPath}")
+            if (request.url.encodedPath == "/alice") {
+                respond(
+                    content = "<html></html>",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
+            } else {
+                restCalled = true
+                error("Unexpected path: ${request.url.encodedPath}")
+            }
         }
         val repo = createRepository(engine)
 
@@ -398,12 +475,22 @@ class UserProfileGraphQlTest {
         assertFalse(decoded.isDeveloperProgramMember)
         assertFalse(decoded.isCampusExpert)
         assertFalse(decoded.isGitHubStar)
+        assertTrue(decoded.achievements.isEmpty())
+        assertTrue(decoded.highlightBadges.isEmpty())
 
         val full = decoded.copy(
             socialAccounts = listOf(SocialAccount("BLUESKY", "https://bsky.app/profile/octo", "Octo")),
             isDeveloperProgramMember = true,
             isCampusExpert = true,
-            isGitHubStar = true
+            isGitHubStar = true,
+            achievements = listOf(
+                Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png"),
+                Achievement("Pull Shark", "x3", "https://github.githubassets.com/assets/pull-shark-silver.png")
+            ),
+            highlightBadges = listOf(
+                ProfileHighlightBadge("pro", "Pro"),
+                ProfileHighlightBadge("developer_program_member", "Developer Program Member")
+            )
         )
         val encoded = encodeSwrPayload(full)
         assertNotNull(encoded)
@@ -458,5 +545,6 @@ class UserProfileGraphQlTest {
         assertFalse(profile.isDeveloperProgramMember)
         assertFalse(profile.isCampusExpert)
         assertFalse(profile.isGitHubStar)
+        assertTrue(profile.achievements.isEmpty())
     }
 }

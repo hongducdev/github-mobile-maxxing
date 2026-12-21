@@ -460,7 +460,8 @@ class GitHubRepository(
     private val graphQlService: GitHubGraphQlService = GitHubGraphQlService(httpClient, networkConfig.baseUrl),
     private val forgejoService: ForgejoGiteaService = ForgejoGiteaService(httpClient),
     private val diskCache: PersistentCacheStore = NoOpPersistentCacheStore,
-    private val diskPersistScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val diskPersistScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+    private val profileAchievementsTimeoutMs: Long = PROFILE_ACHIEVEMENTS_TIMEOUT_MS
 ) {
     val rateLimit: StateFlow<RateLimitInfo> = networkConfig.rateLimit
 
@@ -1800,12 +1801,43 @@ class GitHubRepository(
         forceRefresh = forceRefresh
     ) {
         when (activeProviderType()) {
-            ProviderType.GITHUB -> try {
-                graphQlService.fetchUserProfile(login)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                restService.fetchUserProfileRest(login)
+            ProviderType.GITHUB -> coroutineScope {
+                // Public profile HTML is fetched in parallel with the API profile so its 5s cap never
+                // adds latency to the profile response; failures simply leave achievements empty.
+                val achievementsHtmlJob = async {
+                    fetchProfileAchievementsHtml(httpClient, login, profileAchievementsTimeoutMs)
+                }
+                val profile = try {
+                    try {
+                        graphQlService.fetchUserProfile(login)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        restService.fetchUserProfileRest(login)
+                    }
+                } catch (e: Throwable) {
+                    achievementsHtmlJob.cancel()
+                    throw e
+                }
+                if (profile.isOrganization) {
+                    achievementsHtmlJob.cancel()
+                    profile
+                } else {
+                    val html = achievementsHtmlJob.await()
+                    if (html == null) {
+                        profile
+                    } else {
+                        val parsed = parseProfileHtmlOffMain(html)
+                        if (parsed.achievements.isEmpty() && parsed.highlights.isEmpty()) {
+                            profile
+                        } else {
+                            profile.copy(
+                                achievements = parsed.achievements,
+                                highlightBadges = parsed.highlights
+                            )
+                        }
+                    }
+                }
             }
             ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserProfile(activeForgejoApiBaseUrl(), login)
             ProviderType.LOCAL -> UserProfile(login = login)

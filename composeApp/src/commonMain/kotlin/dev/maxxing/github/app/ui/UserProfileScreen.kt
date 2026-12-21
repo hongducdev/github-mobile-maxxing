@@ -1,5 +1,6 @@
 package dev.maxxing.github.app.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -45,15 +46,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import coil3.compose.AsyncImage
+import coil3.compose.LocalPlatformContext
+import coil3.request.ImageRequest
+import coil3.request.crossfade
 import com.composables.icons.lucide.Activity
 import com.composables.icons.lucide.ArrowLeft
+import com.composables.icons.lucide.BadgeCheck
 import com.composables.icons.lucide.Building2
 import com.composables.icons.lucide.Code
 import com.composables.icons.lucide.ExternalLink
@@ -75,6 +84,7 @@ import com.composables.icons.lucide.Users
 import dev.maxxing.github.app.AppContainer
 import dev.maxxing.github.app.IssuePullTarget
 import dev.maxxing.github.auth.openUrlInBrowser
+import dev.maxxing.github.model.Achievement
 import dev.maxxing.github.model.ActivityEvent
 import dev.maxxing.github.model.ActivityEventKind
 import dev.maxxing.github.model.ContributionCalendar
@@ -124,7 +134,9 @@ internal fun formatLocalizedProfileTabLabel(
 internal enum class ProfileHighlightKind {
     DEVELOPER_PROGRAM,
     CAMPUS_EXPERT,
-    GITHUB_STAR
+    GITHUB_STAR,
+    PRO,
+    HIGHLIGHT
 }
 
 internal data class ProfileHighlight(
@@ -212,16 +224,61 @@ internal fun profileSocialLinks(profile: UserProfile): List<ProfileSocialLink> {
     return links
 }
 
-internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<ProfileHighlight> = buildList {
+internal fun profileHighlightKey(id: String?, label: String): String {
+    val combined = "${id.orEmpty()} $label".lowercase()
+        .replace(Regex("""[^a-z0-9]+"""), " ")
+        .trim()
+    return when {
+        combined.isEmpty() -> "highlight"
+        Regex("""\bpro\b""").containsMatchIn(combined) -> "pro"
+        "developer program" in combined || "developerprogram" in combined -> "developer_program_member"
+        "campus expert" in combined || "campusexpert" in combined -> "campus_expert"
+        "github star" in combined || "githubstar" in combined -> "github_star"
+        "bug bounty" in combined || "bugbounty" in combined -> "security_bug_bounty_hunter"
+        "security advisory" in combined || "advisory credit" in combined -> "security_advisory_credit"
+        else -> combined.replace(' ', '_')
+    }
+}
+
+internal fun profileHighlightDisplayLabel(highlight: ProfileHighlight): String =
+    if (highlight.kind == ProfileHighlightKind.PRO) "PRO" else highlight.label
+
+internal fun profileHighlightAccessibilityLabel(highlight: ProfileHighlight): String =
+    if (highlight.kind == ProfileHighlightKind.PRO) "Pro" else highlight.label
+
+internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<ProfileHighlight> {
+    val result = mutableListOf<ProfileHighlight>()
+    val seenKeys = mutableSetOf<String>()
+    fun add(kind: ProfileHighlightKind, key: String, label: String) {
+        if (seenKeys.add(key)) result += ProfileHighlight(kind, label)
+    }
     if (profile.isDeveloperProgramMember) {
-        add(ProfileHighlight(ProfileHighlightKind.DEVELOPER_PROGRAM, strings.profileHighlightDeveloperProgram))
+        add(
+            ProfileHighlightKind.DEVELOPER_PROGRAM,
+            "developer_program_member",
+            strings.profileHighlightDeveloperProgram
+        )
     }
     if (profile.isCampusExpert) {
-        add(ProfileHighlight(ProfileHighlightKind.CAMPUS_EXPERT, strings.profileHighlightCampusExpert))
+        add(ProfileHighlightKind.CAMPUS_EXPERT, "campus_expert", strings.profileHighlightCampusExpert)
     }
     if (profile.isGitHubStar) {
-        add(ProfileHighlight(ProfileHighlightKind.GITHUB_STAR, strings.profileHighlightGitHubStar))
+        add(ProfileHighlightKind.GITHUB_STAR, "github_star", strings.profileHighlightGitHubStar)
     }
+    for (badge in profile.highlightBadges) {
+        val label = badge.label.trim()
+        if (label.isEmpty()) continue
+        val key = profileHighlightKey(badge.id, label)
+        val kind = when (key) {
+            "developer_program_member" -> ProfileHighlightKind.DEVELOPER_PROGRAM
+            "campus_expert" -> ProfileHighlightKind.CAMPUS_EXPERT
+            "github_star" -> ProfileHighlightKind.GITHUB_STAR
+            "pro" -> ProfileHighlightKind.PRO
+            else -> ProfileHighlightKind.HIGHLIGHT
+        }
+        add(kind, key, label)
+    }
+    return result
 }
 
 internal fun profileFollowerSummaryParts(profile: UserProfile, strings: AppStrings): Pair<String, String> =
@@ -241,6 +298,21 @@ internal fun profileMailtoUri(email: String?): String? {
 internal fun profileWebsiteUrl(blogUrl: String): String {
     val trimmed = blogUrl.trim()
     return if (trimmed.startsWith("http")) trimmed else "https://$trimmed"
+}
+
+internal fun achievementAccessibilityLabel(achievement: Achievement): String {
+    val title = achievement.title.trim()
+    val tier = achievement.tier?.trim()?.lowercase().orEmpty()
+    return when {
+        title.isEmpty() -> tier
+        tier.isEmpty() -> title
+        else -> "$title $tier"
+    }
+}
+
+internal fun visibleProfileAchievements(profile: UserProfile): List<Achievement> {
+    if (profile.isOrganization) return emptyList()
+    return profile.achievements.filter { it.title.isNotBlank() && it.imageUrl.isNotBlank() }
 }
 
 private fun socialProviderIcon(provider: String): androidx.compose.ui.graphics.vector.ImageVector =
@@ -667,12 +739,44 @@ fun UserProfileScreen(
                                                             MaterialTheme.colorScheme.onPrimaryContainer,
                                                             Lucide.Star
                                                         )
+                                                        ProfileHighlightKind.PRO -> Triple(
+                                                            Color(0xFF8250DF),
+                                                            Color.White,
+                                                            MaxxingFilledIcons.Star
+                                                        )
+                                                        ProfileHighlightKind.HIGHLIGHT -> Triple(
+                                                            MaterialTheme.colorScheme.secondaryContainer,
+                                                            MaterialTheme.colorScheme.onSecondaryContainer,
+                                                            Lucide.BadgeCheck
+                                                        )
                                                     }
                                                     ExpressiveStatusPill(
-                                                        label = highlight.label,
+                                                        label = profileHighlightDisplayLabel(highlight),
                                                         containerColor = containerColor,
                                                         contentColor = contentColor,
-                                                        icon = icon
+                                                        icon = icon,
+                                                        modifier = Modifier.clearAndSetSemantics {
+                                                            contentDescription = profileHighlightAccessibilityLabel(highlight)
+                                                        }
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        val achievements = remember(p) { visibleProfileAchievements(p) }
+                                        var failedAchievementUrls by remember(p) { mutableStateOf(emptySet<String>()) }
+                                        val visibleAchievements = achievements.filterNot { it.imageUrl in failedAchievementUrls }
+                                        if (visibleAchievements.isNotEmpty()) {
+                                            FlowRow(
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                visibleAchievements.forEach { achievement ->
+                                                    AchievementBadge(
+                                                        achievement = achievement,
+                                                        onError = {
+                                                            failedAchievementUrls = failedAchievementUrls + achievement.imageUrl
+                                                        }
                                                     )
                                                 }
                                             }
@@ -890,6 +994,30 @@ fun UserSummaryCard(
             }
         }
     }
+}
+
+@Composable
+private fun AchievementBadge(
+    achievement: Achievement,
+    onError: () -> Unit
+) {
+    val context = LocalPlatformContext.current
+    val request = remember(achievement.imageUrl, context) {
+        ImageRequest.Builder(context)
+            .data(achievement.imageUrl)
+            .crossfade(false)
+            .build()
+    }
+    AsyncImage(
+        model = request,
+        contentDescription = achievementAccessibilityLabel(achievement),
+        contentScale = ContentScale.Fit,
+        onError = { onError() },
+        modifier = Modifier
+            .size(40.dp)
+            .clip(MaterialTheme.shapes.small)
+            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+    )
 }
 
 @Composable
