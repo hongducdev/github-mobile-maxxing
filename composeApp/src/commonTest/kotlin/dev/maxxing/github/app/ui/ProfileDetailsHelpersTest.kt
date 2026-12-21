@@ -330,8 +330,10 @@ class ProfileDetailsHelpersTest {
         assertEquals("https://kernel.org", profileWebsiteUrl("kernel.org"))
         assertEquals("https://kernel.org", profileWebsiteUrl("  https://kernel.org "))
         assertEquals("http://kernel.org", profileWebsiteUrl("http://kernel.org"))
-        assertEquals("HTTPS://kernel.org", profileWebsiteUrl("HTTPS://kernel.org"))
-        assertEquals("HTTP://kernel.org", profileWebsiteUrl("HTTP://kernel.org"))
+        assertEquals("https://kernel.org", profileWebsiteUrl("HTTPS://kernel.org"))
+        assertEquals("http://kernel.org", profileWebsiteUrl("HTTP://kernel.org"))
+        assertEquals("https://Example.COM/Path", profileWebsiteUrl("hTtPs://Example.COM/Path"))
+        assertEquals("http://example.com", profileWebsiteUrl("HtTp://example.com"))
         assertEquals("https://httpbin.org", profileWebsiteUrl("httpbin.org"))
         assertEquals("https://httpd.example", profileWebsiteUrl("httpd.example"))
     }

@@ -450,6 +450,45 @@ class ProfileAchievementsTest {
             <ul class="list-style-none"><li><span title="Label: Pro">Pro</span></li></ul>
         """.trimIndent()
         assertTrue(parseProfileHighlights(headingWithSpoofClass).isEmpty())
+
+        val nestedMarkdownBodyReadme = """
+            <main>
+              <div class="markdown-body entry-content">
+                <div class="inner-wrapper">
+                  <div class="code-block">
+                    <h2>Highlights</h2>
+                    <ul class="list-style-none">
+                      <li><span title="Label: Pro">Pro</span></li>
+                    </ul>
+                  </div>
+                </div>
+              </div>
+              <aside class="sidebar">
+                <h2>Highlights</h2>
+                <ul class="list-style-none">
+                  <li><span title="Label: Developer Program Member">Developer Program Member</span></li>
+                </ul>
+              </aside>
+            </main>
+        """.trimIndent()
+        assertEquals(
+            listOf(ProfileHighlightBadge("developer_program_member", "Developer Program Member")),
+            parseProfileHighlights(nestedMarkdownBodyReadme)
+        )
+
+        val readmeOnlyWithNestedDivs = """
+            <article class="markdown-body entry-content">
+              <div class="wrapper">
+                <div class="inner">
+                  <h2>Highlights</h2>
+                  <ul class="list-style-none">
+                    <li><span title="Label: Pro">Pro</span></li>
+                  </ul>
+                </div>
+              </div>
+            </article>
+        """.trimIndent()
+        assertTrue(parseProfileHighlights(readmeOnlyWithNestedDivs).isEmpty())
     }
 
     @Test
@@ -692,9 +731,9 @@ class ProfileAchievementsTest {
     fun profileCacheAndFollowInvalidationNormalizeLoginCaseAndPrefix() = runTest {
         var graphQlRequests = 0
         var htmlRequests = 0
-        val paths = mutableListOf<String>()
+        val paths = TestRequestLog()
         val engine = MockEngine { request ->
-            paths += request.url.encodedPath
+            paths.record(request.url.encodedPath)
             when {
                 request.url.encodedPath == "/graphql" -> {
                     graphQlRequests += 1
@@ -735,12 +774,14 @@ class ProfileAchievementsTest {
 
         repo.setFollowingUser("@TORVALDS", follow = true).getOrThrow()
         assertNull(repo.peekUserProfile("torvalds"))
-        assertTrue(paths.any { it.equals("/user/following/torvalds", ignoreCase = true) })
+        assertTrue(paths.values().any { it.equals("/user/following/torvalds", ignoreCase = true) })
     }
 
     @Test
     fun repositoryForgejoProfileDoesNotFetchGithubHtml() = runTest {
+        val requestedUrls = TestRequestLog()
         val engine = MockEngine { request ->
+            requestedUrls.record("${request.url.host}${request.url.encodedPath}")
             when (request.url.encodedPath) {
                 "/api/v1/users/gitea-user" -> respond(
                     content = """
@@ -780,13 +821,22 @@ class ProfileAchievementsTest {
         assertEquals(12, profile.followersCount)
         assertTrue(profile.achievements.isEmpty())
         assertTrue(profile.highlightBadges.isEmpty())
+        val recordedUrls = requestedUrls.values()
+        assertEquals(
+            listOf(
+                "gitea.example/api/v1/users/gitea-user",
+                "gitea.example/api/v1/user/following/gitea-user"
+            ),
+            recordedUrls
+        )
+        assertTrue(recordedUrls.none { it.startsWith("github.com") || it.contains("/graphql") })
     }
 
     @Test
     fun localProfileMakesNoHttpRequestsAndHasNoAchievements() = runTest {
-        var requests = 0
+        val requestedUrls = TestRequestLog()
         val engine = MockEngine { request ->
-            requests += 1
+            requestedUrls.record("${request.url.host}${request.url.encodedPath}")
             error("Unexpected path: ${request.url.encodedPath}")
         }
         val http = createClient(engine)
@@ -805,6 +855,6 @@ class ProfileAchievementsTest {
 
         assertEquals("someone", profile.login)
         assertTrue(profile.achievements.isEmpty())
-        assertEquals(0, requests)
+        assertTrue(requestedUrls.values().isEmpty())
     }
 }

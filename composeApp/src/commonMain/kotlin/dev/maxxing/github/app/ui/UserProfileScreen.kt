@@ -294,9 +294,14 @@ internal fun openEmailUri(uriHandler: UriHandler, mailto: String): Boolean =
 
 internal fun profileWebsiteUrl(blogUrl: String): String {
     val trimmed = blogUrl.trim()
-    val hasScheme = trimmed.startsWith("http://", ignoreCase = true) ||
-        trimmed.startsWith("https://", ignoreCase = true)
-    return if (hasScheme) trimmed else "https://$trimmed"
+    val schemeEnd = trimmed.indexOf("://")
+    if (schemeEnd > 0) {
+        val scheme = trimmed.substring(0, schemeEnd).lowercase()
+        if (scheme == "http" || scheme == "https") {
+            return "$scheme://${trimmed.substring(schemeEnd + 3)}"
+        }
+    }
+    return "https://$trimmed"
 }
 
 internal fun achievementAccessibilityLabel(achievement: Achievement): String {

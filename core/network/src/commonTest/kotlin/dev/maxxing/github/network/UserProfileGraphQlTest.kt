@@ -235,9 +235,9 @@ class UserProfileGraphQlTest {
 
     @Test
     fun restFallbackStripsAtPrefixFromLogin() = runTest {
-        val paths = mutableListOf<String>()
+        val paths = TestRequestLog()
         val engine = MockEngine { request ->
-            paths += request.url.encodedPath
+            paths.record(request.url.encodedPath)
             when (request.url.encodedPath) {
                 "/graphql" -> respond(
                     content = """{"data": null, "errors": [{"message": "Bad credentials"}]}""",
@@ -263,16 +263,17 @@ class UserProfileGraphQlTest {
         val profile = loadProfile(repo, "@alice")
 
         assertEquals("alice", profile.login)
-        assertTrue("/users/alice" in paths)
-        assertTrue("/alice" in paths)
-        assertTrue(paths.none { it.contains("%40", ignoreCase = true) })
+        val recordedPaths = paths.values()
+        assertTrue("/users/alice" in recordedPaths)
+        assertTrue("/alice" in recordedPaths)
+        assertTrue(recordedPaths.none { it.contains("%40", ignoreCase = true) })
     }
 
     @Test
     fun graphQlErrorsFallBackToRestProfile() = runTest {
-        val paths = mutableListOf<String>()
+        val paths = TestRequestLog()
         val engine = MockEngine { request ->
-            paths += request.url.encodedPath
+            paths.record(request.url.encodedPath)
             when (request.url.encodedPath) {
                 "/graphql" -> respond(
                     content = """
@@ -327,7 +328,7 @@ class UserProfileGraphQlTest {
 
         assertEquals(
             listOf("/alice", "/graphql", "/user/following/alice", "/users/alice"),
-            paths.sorted()
+            paths.values().sorted()
         )
         assertEquals("alice", profile.login)
         assertEquals("Alice", profile.name)
@@ -351,9 +352,9 @@ class UserProfileGraphQlTest {
 
     @Test
     fun graphQlHttpFailureFallsBackToRestProfile() = runTest {
-        val paths = mutableListOf<String>()
+        val paths = TestRequestLog()
         val engine = MockEngine { request ->
-            paths += request.url.encodedPath
+            paths.record(request.url.encodedPath)
             when (request.url.encodedPath) {
                 "/graphql" -> respond(
                     content = """{"message":"Bad Gateway"}""",
@@ -380,7 +381,7 @@ class UserProfileGraphQlTest {
 
         assertEquals(
             listOf("/bob", "/graphql", "/user/following/bob", "/users/bob"),
-            paths.sorted()
+            paths.values().sorted()
         )
         assertEquals("Bob", profile.name)
         assertEquals(2, profile.followersCount)
@@ -392,9 +393,9 @@ class UserProfileGraphQlTest {
 
     @Test
     fun graphQlOrganizationProfileStaysSupportedWithoutRestFallback() = runTest {
-        val paths = mutableListOf<String>()
+        val paths = TestRequestLog()
         val engine = MockEngine { request ->
-            paths += request.url.encodedPath
+            paths.record(request.url.encodedPath)
             when (request.url.encodedPath) {
                 "/graphql" -> respond(
                     content = """
@@ -438,10 +439,11 @@ class UserProfileGraphQlTest {
 
         val profile = loadProfile(repo, "JetBrains")
 
-        assertTrue("/graphql" in paths)
-        assertTrue(paths.all { it == "/graphql" || it == "/JetBrains" })
-        assertFalse("/users/JetBrains" in paths)
-        assertFalse("/user/following/JetBrains" in paths)
+        val recordedPaths = paths.values()
+        assertTrue("/graphql" in recordedPaths)
+        assertTrue(recordedPaths.all { it == "/graphql" || it == "/JetBrains" })
+        assertFalse("/users/JetBrains" in recordedPaths)
+        assertFalse("/user/following/JetBrains" in recordedPaths)
         assertEquals("JetBrains", profile.login)
         assertEquals("JetBrains", profile.name)
         assertTrue(profile.isOrganization)

@@ -41,7 +41,8 @@ private val ACHIEVEMENT_TIER_IN_TEXT_REGEX = Regex("""\bx([0-9]{1,3})\b""")
 private val HTML_ENTITY_REGEX = Regex("""&(?:#([0-9]{1,7})|#[xX]([0-9A-Fa-f]{1,6})|([A-Za-z]{2,10}));""")
 private val HIGHLIGHTS_HEADING_REGEX = Regex("""<h2\b[^>]*>\s*Highlights\s*</h2>""", RegexOption.IGNORE_CASE)
 private val ANY_H2_START_REGEX = Regex("""<h2\b""", RegexOption.IGNORE_CASE)
-private val MARKDOWN_BODY_START_REGEX = Regex("""<(article|div)\b[^>]*\bmarkdown-body\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val HTML_CONTAINER_TAG_REGEX = Regex("""<(/?)(article|div)\b[^>]*>""", RegexOption.IGNORE_CASE)
+private val MARKDOWN_BODY_CLASS_REGEX = Regex("""\bmarkdown-body\b""", RegexOption.IGNORE_CASE)
 private val HIGHLIGHT_LABEL_TITLE_REGEX = Regex(
     """title\s*=\s*(?:"Label:\s*([^"]+)"|'Label:\s*([^']+)')""",
     RegexOption.IGNORE_CASE
@@ -249,18 +250,19 @@ private fun parseFallbackHighlightTitles(html: String, afterHeading: Int): List<
 }
 
 private fun isInsideMarkdownBody(html: String, index: Int): Boolean {
-    var inside = false
-    for (match in MARKDOWN_BODY_START_REGEX.findAll(html)) {
+    val openContainers = ArrayDeque<Boolean>()
+    for (match in HTML_CONTAINER_TAG_REGEX.findAll(html)) {
         if (match.range.first >= index) break
-        val tagName = match.groupValues[1].lowercase()
-        val closing = html.lastIndexOf("</$tagName>", startIndex = index, ignoreCase = true)
-        if (closing < match.range.first) {
-            inside = true
-        } else {
-            inside = false
+        if (match.value.endsWith("/>")) continue
+        if (match.groupValues[1].isEmpty()) {
+            val attributes = parseHtmlAttributes(match.value)
+            val isMarkdown = MARKDOWN_BODY_CLASS_REGEX.containsMatchIn(attributes["class"].orEmpty())
+            openContainers.addLast(isMarkdown)
+        } else if (openContainers.isNotEmpty()) {
+            openContainers.removeLast()
         }
     }
-    return inside
+    return openContainers.any { it }
 }
 
 private fun extractHighlightLabel(content: String): String? {
