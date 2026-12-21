@@ -1,5 +1,6 @@
 package dev.maxxing.github.app.ui
 
+import androidx.compose.ui.platform.UriHandler
 import dev.maxxing.github.model.Achievement
 import dev.maxxing.github.model.ProfileHighlightBadge
 import dev.maxxing.github.model.SocialAccount
@@ -197,7 +198,7 @@ class ProfileDetailsHelpersTest {
         assertEquals(
             listOf(
                 ProfileHighlight(ProfileHighlightKind.PRO, "Pro"),
-                ProfileHighlight(ProfileHighlightKind.CAMPUS_EXPERT, "GitHub Campus Expert"),
+                ProfileHighlight(ProfileHighlightKind.CAMPUS_EXPERT, "Campus Expert"),
                 ProfileHighlight(ProfileHighlightKind.HIGHLIGHT, "Security advisory credit")
             ),
             highlights
@@ -205,23 +206,39 @@ class ProfileDetailsHelpersTest {
     }
 
     @Test
+    fun nonExactProLabelsAreNotTreatedAsProHighlight() {
+        val profile = baseProfile.copy(
+            highlightBadges = listOf(
+                ProfileHighlightBadge("", "Pro Bono"),
+                ProfileHighlightBadge("", "GitHub Pro Trial"),
+                ProfileHighlightBadge("pro", "GitHub Pro"),
+                ProfileHighlightBadge("", "github pro")
+            )
+        )
+
+        val highlights = profileHighlights(profile, EnglishStrings)
+
+        assertEquals(
+            listOf(
+                ProfileHighlight(ProfileHighlightKind.HIGHLIGHT, "Pro Bono"),
+                ProfileHighlight(ProfileHighlightKind.HIGHLIGHT, "GitHub Pro Trial"),
+                ProfileHighlight(ProfileHighlightKind.PRO, "Pro")
+            ),
+            highlights
+        )
+    }
+
+    @Test
     fun followerSummaryMatchesWebStyleInAllFourLocales() {
-        assertEquals(
-            "71 followers · 63 following",
-            profileFollowerSummary(baseProfile, EnglishStrings)
-        )
-        assertEquals(
-            "フォロワー 71 · フォロー中 63",
-            profileFollowerSummary(baseProfile, JapaneseStrings)
-        )
-        assertEquals(
-            "71 关注者 · 63 关注中",
-            profileFollowerSummary(baseProfile, SimplifiedChineseStrings)
-        )
-        assertEquals(
-            "71 關注者 · 63 關注中",
-            profileFollowerSummary(baseProfile, TraditionalChineseStrings)
-        )
+        fun summary(strings: dev.maxxing.github.ui.i18n.AppStrings): String =
+            profileFollowerSummaryParts(baseProfile, strings).let { (followers, following) ->
+                "$followers · $following"
+            }
+
+        assertEquals("71 followers · 63 following", summary(EnglishStrings))
+        assertEquals("フォロワー 71 · フォロー中 63", summary(JapaneseStrings))
+        assertEquals("71 关注者 · 63 关注中", summary(SimplifiedChineseStrings))
+        assertEquals("71 關注者 · 63 關注中", summary(TraditionalChineseStrings))
         assertEquals(
             "71 followers" to "63 following",
             profileFollowerSummaryParts(baseProfile, EnglishStrings)
@@ -267,6 +284,7 @@ class ProfileDetailsHelpersTest {
     @Test
     fun mailtoUriOnlyAcceptsPlausibleEmailAddresses() {
         assertEquals("mailto:octo@example.com", profileMailtoUri("  octo@example.com "))
+        assertEquals("mailto:octo+tag@example.com", profileMailtoUri("octo+tag@example.com"))
         assertNull(profileMailtoUri(null))
         assertNull(profileMailtoUri(""))
         assertNull(profileMailtoUri("   "))
@@ -275,6 +293,36 @@ class ProfileDetailsHelpersTest {
         assertNull(profileMailtoUri("octo@"))
         assertNull(profileMailtoUri("octo @example.com"))
         assertNull(profileMailtoUri("octo@example.com\nBcc: evil@example.com"))
+        assertNull(profileMailtoUri("octo@example.com?bcc=evil@example.com&subject=Phishing"))
+        assertNull(profileMailtoUri("octo@example.com&subject=x"))
+        assertNull(profileMailtoUri("octo@example.com#fragment"))
+        assertNull(profileMailtoUri("a@b,c@d"))
+        assertNull(profileMailtoUri("a;b@example.com"))
+        assertNull(profileMailtoUri("a/b@example.com"))
+        assertNull(profileMailtoUri("a\\b@example.com"))
+        assertNull(profileMailtoUri("a\"b@example.com"))
+        assertNull(profileMailtoUri("a<b@example.com"))
+        assertNull(profileMailtoUri("a>b@example.com"))
+        assertNull(profileMailtoUri("a@b@c"))
+    }
+
+    @Test
+    fun openEmailUriHandlesMissingMailHandlerWithoutThrowing() {
+        val opened = mutableListOf<String>()
+        val working = object : UriHandler {
+            override fun openUri(uri: String) {
+                opened += uri
+            }
+        }
+        val failing = object : UriHandler {
+            override fun openUri(uri: String) {
+                throw IllegalArgumentException("No mail app")
+            }
+        }
+
+        assertTrue(openEmailUri(working, "mailto:octo@example.com"))
+        assertEquals(listOf("mailto:octo@example.com"), opened)
+        assertFalse(openEmailUri(failing, "mailto:octo@example.com"))
     }
 
     @Test
@@ -282,6 +330,10 @@ class ProfileDetailsHelpersTest {
         assertEquals("https://kernel.org", profileWebsiteUrl("kernel.org"))
         assertEquals("https://kernel.org", profileWebsiteUrl("  https://kernel.org "))
         assertEquals("http://kernel.org", profileWebsiteUrl("http://kernel.org"))
+        assertEquals("HTTPS://kernel.org", profileWebsiteUrl("HTTPS://kernel.org"))
+        assertEquals("HTTP://kernel.org", profileWebsiteUrl("HTTP://kernel.org"))
+        assertEquals("https://httpbin.org", profileWebsiteUrl("httpbin.org"))
+        assertEquals("https://httpd.example", profileWebsiteUrl("httpd.example"))
     }
 
     @Test

@@ -99,6 +99,7 @@ class GitHubNetworkConfig(
             val active = sessionManager.session.value
             if (active == null) {
                 request.headers.remove(HttpHeaders.Authorization)
+                if (!request.url.isApiUrl()) request.headers.remove("X-GitHub-Api-Version")
                 return@intercept execute(request)
             }
             val accountId = active.resolvedAccountId()
@@ -108,6 +109,7 @@ class GitHubNetworkConfig(
                         // Never send the token to other hosts (e.g. a redirect to a log download URL) or
                         // to an endpoint outside the one user-attachment upload path.
                         request.headers.remove(HttpHeaders.Authorization)
+                        request.headers.remove("X-GitHub-Api-Version")
                         return@intercept execute(request)
                     }
                     val token = sessionManager.refreshSessionIfExpiringSoon(accountId)?.accessToken
@@ -147,6 +149,7 @@ class GitHubNetworkConfig(
                 }
                 ProviderType.LOCAL -> {
                     request.headers.remove(HttpHeaders.Authorization)
+                    request.headers.remove("X-GitHub-Api-Version")
                     execute(request)
                 }
             }

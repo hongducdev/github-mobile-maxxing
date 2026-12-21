@@ -644,6 +644,9 @@ class GitHubRepository(
     private val receivedEventsCache = LruMemoryCache<String, List<ActivityEvent>>(ttl = 60.seconds, maxEntries = 8)
     private val userEventsCache = LruMemoryCache<String, List<ActivityEvent>>(ttl = 60.seconds, maxEntries = 12)
     private val userProfileCache = LruMemoryCache<String, UserProfile>(ttl = 300.seconds, maxEntries = 24)
+
+    private fun normalizeUserLogin(login: String): String =
+        login.trim().removePrefix("@").lowercase()
     private val userReposCache = LruMemoryCache<String, List<RepoSummary>>(ttl = 300.seconds, maxEntries = 24)
     private val userStarredCache = LruMemoryCache<String, List<RepoSummary>>(ttl = 300.seconds, maxEntries = 24)
     private val userOrgsCache = LruMemoryCache<String, List<OrganizationSummary>>(ttl = 300.seconds, maxEntries = 24)
@@ -793,7 +796,7 @@ class GitHubRepository(
         userEventsCache.peek(login)
 
     fun peekUserProfile(login: String): UserProfile? =
-        userProfileCache.peek(login)
+        userProfileCache.peek(normalizeUserLogin(login))
 
     fun peekUserRepositories(login: String): List<RepoSummary>? =
         userReposCache.peek(login)
@@ -1794,63 +1797,70 @@ class GitHubRepository(
     suspend fun getUserProfile(
         login: String,
         forceRefresh: Boolean = false
-    ): Result<UserProfile> = cachedFetch(
-        cache = userProfileCache,
-        cacheKey = login,
-        flightNamespace = "userProfile",
-        forceRefresh = forceRefresh
-    ) {
-        when (activeProviderType()) {
-            ProviderType.GITHUB -> coroutineScope {
-                // Public profile HTML is fetched in parallel with the API profile so its 5s cap never
-                // adds latency to the profile response; failures simply leave achievements empty.
-                val achievementsHtmlJob = async {
-                    fetchProfileAchievementsHtml(httpClient, login, profileAchievementsTimeoutMs)
-                }
-                val profile = try {
-                    try {
-                        graphQlService.fetchUserProfile(login)
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        restService.fetchUserProfileRest(login)
+    ): Result<UserProfile> {
+        val cleanLogin = login.trim().removePrefix("@")
+        val cacheKey = normalizeUserLogin(login)
+        return cachedFetch(
+            cache = userProfileCache,
+            cacheKey = cacheKey,
+            flightNamespace = "userProfile",
+            forceRefresh = forceRefresh
+        ) {
+            when (activeProviderType()) {
+                ProviderType.GITHUB -> coroutineScope {
+                    // Public profile HTML is fetched in parallel with the API profile. The HTML fetch is
+                    // capped at 5s, so a slower HTML response can add at most the remaining timeout wait;
+                    // failures leave achievements/highlights empty. Organization profiles dispatch the
+                    // HTML request before GraphQL identifies them as orgs, then cancel/discard it.
+                    val achievementsHtmlJob = async {
+                        fetchProfileAchievementsHtml(httpClient, cleanLogin, profileAchievementsTimeoutMs)
                     }
-                } catch (e: Throwable) {
-                    achievementsHtmlJob.cancel()
-                    throw e
-                }
-                if (profile.isOrganization) {
-                    achievementsHtmlJob.cancel()
-                    profile
-                } else {
-                    val html = achievementsHtmlJob.await()
-                    if (html == null) {
+                    val profile = try {
+                        try {
+                            graphQlService.fetchUserProfile(cleanLogin)
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            restService.fetchUserProfileRest(cleanLogin)
+                        }
+                    } catch (e: Throwable) {
+                        achievementsHtmlJob.cancel()
+                        throw e
+                    }
+                    if (profile.isOrganization) {
+                        achievementsHtmlJob.cancel()
                         profile
                     } else {
-                        val parsed = parseProfileHtmlOffMain(html)
-                        if (parsed.achievements.isEmpty() && parsed.highlights.isEmpty()) {
+                        val html = achievementsHtmlJob.await()
+                        if (html == null) {
                             profile
                         } else {
-                            profile.copy(
-                                achievements = parsed.achievements,
-                                highlightBadges = parsed.highlights
-                            )
+                            val parsed = parseProfileHtmlOffMain(html)
+                            if (parsed.achievements.isEmpty() && parsed.highlights.isEmpty()) {
+                                profile
+                            } else {
+                                profile.copy(
+                                    achievements = parsed.achievements,
+                                    highlightBadges = parsed.highlights
+                                )
+                            }
                         }
                     }
                 }
+                ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserProfile(activeForgejoApiBaseUrl(), cleanLogin)
+                ProviderType.LOCAL -> UserProfile(login = cleanLogin)
             }
-            ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserProfile(activeForgejoApiBaseUrl(), login)
-            ProviderType.LOCAL -> UserProfile(login = login)
         }
     }
 
     suspend fun setFollowingUser(login: String, follow: Boolean): Result<Unit> = runMutationCancellable {
+        val cleanLogin = login.trim().removePrefix("@")
         when (activeProviderType()) {
-            ProviderType.GITHUB -> restService.setFollowingUser(login, follow)
-            ProviderType.FORGEJO_GITEA -> forgejoService.setFollowingUser(activeForgejoApiBaseUrl(), login, follow)
+            ProviderType.GITHUB -> restService.setFollowingUser(cleanLogin, follow)
+            ProviderType.FORGEJO_GITEA -> forgejoService.setFollowingUser(activeForgejoApiBaseUrl(), cleanLogin, follow)
             ProviderType.LOCAL -> Unit
         }
-        userProfileCache.invalidate(login)
+        userProfileCache.invalidate(normalizeUserLogin(login))
         profileCache.clear()
     }
 

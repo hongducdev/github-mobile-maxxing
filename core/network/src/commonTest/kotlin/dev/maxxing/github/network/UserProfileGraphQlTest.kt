@@ -21,7 +21,10 @@ import io.ktor.http.content.OutgoingContent
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -59,6 +62,11 @@ class UserProfileGraphQlTest {
         sessionManager.initialize()
         return GitHubRepository(sessionManager, httpClient = http)
     }
+
+    private suspend fun loadProfile(repo: GitHubRepository, login: String): UserProfile =
+        withContext(Dispatchers.Default) {
+            withTimeout(5_000) { repo.getUserProfile(login).getOrThrow() }
+        }
 
     @Test
     fun graphQlProfileParsesSocialProvidersFlagsEmailAndCounts() = runTest {
@@ -137,7 +145,7 @@ class UserProfileGraphQlTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("torvalds").getOrThrow()
+        val profile = loadProfile(repo, "torvalds")
 
         assertTrue(capturedBody.contains("socialAccounts(first: 20)"))
         assertTrue(capturedBody.contains("organization(login:"))
@@ -203,19 +211,61 @@ class UserProfileGraphQlTest {
                     status = HttpStatusCode.OK,
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
+                "/plain" -> respond(
+                    content = "<html><body>No achievements</body></html>",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("plain").getOrThrow()
+        val profile = loadProfile(repo, "plain")
 
         assertFalse(profile.isDeveloperProgramMember)
         assertFalse(profile.isCampusExpert)
         assertFalse(profile.isGitHubStar)
         assertTrue(profile.socialAccounts.isEmpty())
+        assertTrue(profile.achievements.isEmpty())
+        assertTrue(profile.highlightBadges.isEmpty())
         assertEquals(1, profile.followersCount)
         assertEquals(2, profile.followingCount)
+    }
+
+    @Test
+    fun restFallbackStripsAtPrefixFromLogin() = runTest {
+        val paths = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            paths += request.url.encodedPath
+            when (request.url.encodedPath) {
+                "/graphql" -> respond(
+                    content = """{"data": null, "errors": [{"message": "Bad credentials"}]}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "/users/alice" -> respond(
+                    content = """{"login":"alice","name":"Alice","type":"User","followers":2,"following":1,"public_repos":4}""",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "/user/following/alice" -> respond("", HttpStatusCode.NoContent)
+                "/alice" -> respond(
+                    content = "<html></html>",
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "text/html")
+                )
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val profile = loadProfile(repo, "@alice")
+
+        assertEquals("alice", profile.login)
+        assertTrue("/users/alice" in paths)
+        assertTrue("/alice" in paths)
+        assertTrue(paths.none { it.contains("%40", ignoreCase = true) })
     }
 
     @Test
@@ -273,7 +323,7 @@ class UserProfileGraphQlTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("alice").getOrThrow()
+        val profile = loadProfile(repo, "alice")
 
         assertEquals(
             listOf("/alice", "/graphql", "/user/following/alice", "/users/alice"),
@@ -326,7 +376,7 @@ class UserProfileGraphQlTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("bob").getOrThrow()
+        val profile = loadProfile(repo, "bob")
 
         assertEquals(
             listOf("/bob", "/graphql", "/user/following/bob", "/users/bob"),
@@ -386,7 +436,7 @@ class UserProfileGraphQlTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("JetBrains").getOrThrow()
+        val profile = loadProfile(repo, "JetBrains")
 
         assertTrue("/graphql" in paths)
         assertTrue(paths.all { it == "/graphql" || it == "/JetBrains" })

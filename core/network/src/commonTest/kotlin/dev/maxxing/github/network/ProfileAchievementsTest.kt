@@ -19,6 +19,8 @@ import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
@@ -27,9 +29,9 @@ import kotlinx.serialization.json.Json
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlin.time.TimeSource
 
 private class AchievementsTestTokenStore(
     var session: AuthSession? = AuthSession("tok_achievements", userLogin = "octocat")
@@ -47,6 +49,7 @@ private class AchievementsTestTokenStore(
     override suspend fun loadSeenNotificationMarkers() = emptyMap<String, String>()
 }
 
+@OptIn(ExperimentalCoroutinesApi::class)
 class ProfileAchievementsTest {
 
     private fun createClient(engine: MockEngine): HttpClient = HttpClient(engine) {
@@ -169,6 +172,48 @@ class ProfileAchievementsTest {
         assertTrue(parseProfileAchievements("   ").isEmpty())
         assertTrue(parseProfileAchievements("<html><body><img src=\"https://github.githubassets.com/a.png\" alt=\"Achievement: Nope\"></body></html>").isEmpty())
         assertTrue(parseProfileAchievements("<html><body>no badges</body></html>").isEmpty())
+    }
+
+    @Test
+    fun trailingBadgeWithoutClosingAnchorOrNextImgDoesNotThrow() {
+        val html = """
+            <div class="achievements">
+              <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                   alt="Achievement: Quickdraw"
+                   class="achievement-badge-sidebar" />
+            </div>
+        """.trimIndent()
+
+        assertEquals(
+            listOf(Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")),
+            parseProfileAchievements(html)
+        )
+        assertEquals(
+            ParsedProfileHtml(
+                achievements = listOf(
+                    Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")
+                )
+            ),
+            parseProfileHtml(html)
+        )
+        val withHighlights = """
+            <div class="profile">
+              <div class="achievements">
+                <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                     alt="Achievement: Quickdraw"
+                     class="achievement-badge-sidebar" />
+              </div>
+              <div class="border-top">
+                <h2 class="h4 mb-2">Highlights</h2>
+                <ul class="list-style-none">
+                  <li class="mt-2"><span title="Label: Pro" class="Label Label--purple text-uppercase"> Pro </span></li>
+                </ul>
+              </div>
+            </div>
+        """.trimIndent()
+        val parsed = parseProfileHtml(withHighlights)
+        assertEquals(1, parsed.achievements.size)
+        assertEquals(listOf(ProfileHighlightBadge("pro", "Pro")), parsed.highlights)
     }
 
     @Test
@@ -375,6 +420,59 @@ class ProfileAchievementsTest {
     }
 
     @Test
+    fun readmeHighlightsHeadingIsNotScrapedAsOfficialHighlights() {
+        val readmeSpoof = """
+            <article class="markdown-body entry-content container-lg" itemprop="text">
+              <div class="markdown-heading">
+                <h2 tabindex="-1" class="heading-element" dir="auto">Highlights</h2>
+              </div>
+              <ul>
+                <li><span title="Label: Pro">Pro</span></li>
+                <li>GitHub Star</li>
+                <li>Developer Program Member</li>
+              </ul>
+            </article>
+        """.trimIndent()
+        assertTrue(parseProfileHighlights(readmeSpoof).isEmpty())
+
+        val plainReadmeHeadingInsideMarkdownBody = """
+            <article class="markdown-body entry-content">
+              <h2>Highlights</h2>
+              <ul class="list-style-none">
+                <li><span title="Label: Pro">Pro</span></li>
+              </ul>
+            </article>
+        """.trimIndent()
+        assertTrue(parseProfileHighlights(plainReadmeHeadingInsideMarkdownBody).isEmpty())
+
+        val headingWithSpoofClass = """
+            <h2 class="heading-element mb-2">Highlights</h2>
+            <ul class="list-style-none"><li><span title="Label: Pro">Pro</span></li></ul>
+        """.trimIndent()
+        assertTrue(parseProfileHighlights(headingWithSpoofClass).isEmpty())
+    }
+
+    @Test
+    fun fallbackHighlightsAreBoundedAndOnlyUseExplicitTitleLabels() {
+        val html = """
+            <div class="sidebar">
+              <h2 class="h4 mb-2">Highlights</h2>
+              <div class="broken">
+                <span title="Label: Pro">Pro</span>
+                <span>Fake Badge Without Title</span>
+              </div>
+              <h2>Next Section</h2>
+              <span title="Label: GitHub Star">GitHub Star</span>
+              <div><span title="Label: Campus Expert">Campus Expert</span></div>
+            </div>
+        """.trimIndent()
+
+        val highlights = parseProfileHighlights(html)
+
+        assertEquals(listOf(ProfileHighlightBadge("pro", "Pro")), highlights)
+    }
+
+    @Test
     fun malformedOrMissingHighlightsDoNotCrashOrInventBadges() {
         assertEquals(emptyList(), parseProfileHighlights(""))
         assertEquals(emptyList(), parseProfileHighlights("<h2>Highlights</h2>"))
@@ -412,7 +510,7 @@ class ProfileAchievementsTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("alice").getOrThrow()
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
 
         assertEquals("Alice", profile.name)
         assertTrue(profile.achievements.isEmpty())
@@ -433,7 +531,7 @@ class ProfileAchievementsTest {
         }
         val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("alice").getOrThrow()
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
 
         assertEquals("Alice", profile.name)
         assertTrue(profile.achievements.isEmpty())
@@ -465,6 +563,7 @@ class ProfileAchievementsTest {
 
         assertEquals("Alice", profile.name)
         assertTrue(profile.achievements.isEmpty())
+        assertEquals(50L, testScheduler.currentTime)
     }
 
     @Test
@@ -484,10 +583,203 @@ class ProfileAchievementsTest {
         assertNull(fetchProfileAchievementsHtml(http, "alice", timeoutMs = 50))
 
         mode = "timeout"
-        val started = TimeSource.Monotonic.markNow()
+        val timeoutStart = testScheduler.currentTime
         assertNull(fetchProfileAchievementsHtml(http, "alice", timeoutMs = 30))
-        val elapsedMs = started.elapsedNow().inWholeMilliseconds
-        assertTrue(elapsedMs < 2_000, "timeout should cap the fetch, took ${elapsedMs}ms")
+        assertEquals(timeoutStart + 30L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun productionNetworkConfigKeepsTokenAndApiVersionOffProfileHtml() = runTest {
+        var graphQlAuthorization: String? = null
+        var graphQlApiVersion: String? = null
+        var htmlAuthorization: String? = "unset"
+        var htmlApiVersion: String? = "unset"
+        var htmlAccept: String? = null
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/graphql" -> {
+                    graphQlAuthorization = request.headers[HttpHeaders.Authorization]
+                    graphQlApiVersion = request.headers["X-GitHub-Api-Version"]
+                    respond(
+                        content = profileJson("alice"),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+                "/alice" -> {
+                    htmlAuthorization = request.headers[HttpHeaders.Authorization]
+                    htmlApiVersion = request.headers["X-GitHub-Api-Version"]
+                    htmlAccept = request.headers[HttpHeaders.Accept]
+                    respond(
+                        content = "<html><body>no badges</body></html>",
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "text/html")
+                    )
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val sessionManager = SessionManager(AchievementsTestTokenStore(), DeviceFlowClient(HttpClient(engine)))
+        sessionManager.initialize()
+        val http = GitHubNetworkConfig(sessionManager).createHttpClient(engine)
+        val repo = GitHubRepository(sessionManager = sessionManager, httpClient = http)
+
+        withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
+
+        assertEquals("Bearer tok_achievements", graphQlAuthorization)
+        assertEquals("2022-11-28", graphQlApiVersion)
+        assertNull(htmlAuthorization)
+        assertNull(htmlApiVersion)
+        assertEquals("text/html", htmlAccept?.substringBefore(','))
+    }
+
+    @Test
+    fun concurrentProfileLoadsShareOneGraphQlAndOneHtmlRequest() = runTest {
+        val graphQlStarted = CompletableDeferred<Unit>()
+        val releaseGraphQl = CompletableDeferred<Unit>()
+        var graphQlRequests = 0
+        var htmlRequests = 0
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath.lowercase()) {
+                "/graphql" -> {
+                    graphQlRequests += 1
+                    graphQlStarted.complete(Unit)
+                    releaseGraphQl.await()
+                    respond(
+                        content = profileJson("torvalds", "Linus"),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+                "/torvalds" -> {
+                    htmlRequests += 1
+                    respond(
+                        content = """
+                            <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+                                 alt="Achievement: Quickdraw"
+                                 class="achievement-badge-sidebar" />
+                        """.trimIndent(),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "text/html")
+                    )
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine)
+
+        withContext(Dispatchers.Default) {
+            val first = async { repo.getUserProfile("Torvalds") }
+            val second = async { repo.getUserProfile("@torvalds") }
+            graphQlStarted.await()
+            delay(50)
+            releaseGraphQl.complete(Unit)
+            val firstProfile = first.await().getOrThrow()
+            val secondProfile = second.await().getOrThrow()
+
+            assertEquals("Linus", firstProfile.name)
+            assertEquals(firstProfile.achievements, secondProfile.achievements)
+            assertEquals(
+                listOf(Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")),
+                firstProfile.achievements
+            )
+        }
+        assertEquals(1, graphQlRequests)
+        assertEquals(1, htmlRequests)
+    }
+
+    @Test
+    fun profileCacheAndFollowInvalidationNormalizeLoginCaseAndPrefix() = runTest {
+        var graphQlRequests = 0
+        var htmlRequests = 0
+        val paths = mutableListOf<String>()
+        val engine = MockEngine { request ->
+            paths += request.url.encodedPath
+            when {
+                request.url.encodedPath == "/graphql" -> {
+                    graphQlRequests += 1
+                    respond(
+                        content = profileJson("torvalds", "Linus"),
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "application/json")
+                    )
+                }
+                request.url.encodedPath.equals("/torvalds", ignoreCase = true) -> {
+                    htmlRequests += 1
+                    respond(
+                        content = "<html><body>no badges</body></html>",
+                        status = HttpStatusCode.OK,
+                        headers = headersOf(HttpHeaders.ContentType, "text/html")
+                    )
+                }
+                request.url.encodedPath.equals("/user/following/torvalds", ignoreCase = true) -> {
+                    respond("", HttpStatusCode.NoContent)
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("Torvalds").getOrThrow() }
+
+        assertEquals("torvalds", profile.login)
+        assertEquals(1, graphQlRequests)
+        assertEquals(1, htmlRequests)
+        assertNotNull(repo.peekUserProfile("torvalds"))
+        assertNotNull(repo.peekUserProfile("@TORVALDS"))
+
+        val cached = withContext(Dispatchers.Default) { repo.getUserProfile("@torvalds").getOrThrow() }
+        assertEquals("torvalds", cached.login)
+        assertEquals(1, graphQlRequests)
+        assertEquals(1, htmlRequests)
+
+        repo.setFollowingUser("@TORVALDS", follow = true).getOrThrow()
+        assertNull(repo.peekUserProfile("torvalds"))
+        assertTrue(paths.any { it.equals("/user/following/torvalds", ignoreCase = true) })
+    }
+
+    @Test
+    fun repositoryForgejoProfileDoesNotFetchGithubHtml() = runTest {
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/api/v1/users/gitea-user" -> respond(
+                    content = """
+                        {
+                          "id": 7,
+                          "login": "gitea-user",
+                          "full_name": "Gitea User",
+                          "avatar_url": "https://gitea.example/avatars/u.png",
+                          "followers_count": 12,
+                          "following_count": 4
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "/api/v1/user/following/gitea-user" -> respond("", HttpStatusCode.NoContent)
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val store = AchievementsTestTokenStore(
+            AuthSession(
+                accessToken = "fg_token",
+                userLogin = "gitea-user",
+                providerType = ProviderType.FORGEJO_GITEA,
+                baseUrl = "https://gitea.example",
+                apiBaseUrl = "https://gitea.example/api/v1"
+            )
+        )
+        val http = createClient(engine)
+        val sessionManager = SessionManager(store, DeviceFlowClient(http))
+        sessionManager.initialize()
+        val repo = GitHubRepository(sessionManager = sessionManager, httpClient = http)
+
+        val profile = repo.getUserProfile("gitea-user").getOrThrow()
+
+        assertEquals("Gitea User", profile.name)
+        assertEquals(12, profile.followersCount)
+        assertTrue(profile.achievements.isEmpty())
+        assertTrue(profile.highlightBadges.isEmpty())
     }
 
     @Test

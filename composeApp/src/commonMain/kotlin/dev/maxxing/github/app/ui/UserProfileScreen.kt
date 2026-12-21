@@ -20,17 +20,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.PrimaryScrollableTabRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
@@ -40,6 +39,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -50,9 +50,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,6 +93,7 @@ import dev.maxxing.github.model.OrganizationSummary
 import dev.maxxing.github.model.RepoSummary
 import dev.maxxing.github.model.UserProfile
 import dev.maxxing.github.model.UserSummary
+import dev.maxxing.github.model.canonicalProfileHighlightId
 import dev.maxxing.github.ui.components.MaxxingFilledIcons
 import dev.maxxing.github.ui.components.ExpressiveStatusPill
 import dev.maxxing.github.ui.components.FollowActionButton
@@ -224,21 +226,8 @@ internal fun profileSocialLinks(profile: UserProfile): List<ProfileSocialLink> {
     return links
 }
 
-internal fun profileHighlightKey(id: String?, label: String): String {
-    val combined = "${id.orEmpty()} $label".lowercase()
-        .replace(Regex("""[^a-z0-9]+"""), " ")
-        .trim()
-    return when {
-        combined.isEmpty() -> "highlight"
-        Regex("""\bpro\b""").containsMatchIn(combined) -> "pro"
-        "developer program" in combined || "developerprogram" in combined -> "developer_program_member"
-        "campus expert" in combined || "campusexpert" in combined -> "campus_expert"
-        "github star" in combined || "githubstar" in combined -> "github_star"
-        "bug bounty" in combined || "bugbounty" in combined -> "security_bug_bounty_hunter"
-        "security advisory" in combined || "advisory credit" in combined -> "security_advisory_credit"
-        else -> combined.replace(' ', '_')
-    }
-}
+internal fun profileHighlightKey(id: String?, label: String): String =
+    canonicalProfileHighlightId(id = id, label = label)
 
 internal fun profileHighlightDisplayLabel(highlight: ProfileHighlight): String =
     if (highlight.kind == ProfileHighlightKind.PRO) "PRO" else highlight.label
@@ -276,7 +265,14 @@ internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<
             "pro" -> ProfileHighlightKind.PRO
             else -> ProfileHighlightKind.HIGHLIGHT
         }
-        add(kind, key, label)
+        val displayLabel = when (kind) {
+            ProfileHighlightKind.DEVELOPER_PROGRAM -> strings.profileHighlightDeveloperProgram
+            ProfileHighlightKind.CAMPUS_EXPERT -> strings.profileHighlightCampusExpert
+            ProfileHighlightKind.GITHUB_STAR -> strings.profileHighlightGitHubStar
+            ProfileHighlightKind.PRO -> "Pro"
+            ProfileHighlightKind.HIGHLIGHT -> label
+        }
+        add(kind, key, displayLabel)
     }
     return result
 }
@@ -284,20 +280,23 @@ internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<
 internal fun profileFollowerSummaryParts(profile: UserProfile, strings: AppStrings): Pair<String, String> =
     strings.profileFollowersCount(profile.followersCount) to strings.profileFollowingCount(profile.followingCount)
 
-internal fun profileFollowerSummary(profile: UserProfile, strings: AppStrings): String =
-    profileFollowerSummaryParts(profile, strings).let { (followers, following) -> "$followers · $following" }
-
 internal fun profileMailtoUri(email: String?): String? {
     val trimmed = email?.trim().orEmpty()
     if (trimmed.isEmpty() || trimmed.length > 320) return null
     if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }) return null
-    if (!trimmed.contains('@') || trimmed.startsWith("@") || trimmed.endsWith("@")) return null
+    if (trimmed.count { it == '@' } != 1 || trimmed.startsWith("@") || trimmed.endsWith("@")) return null
+    if (trimmed.any { it in "?&#,;/\\\"<>" }) return null
     return "mailto:$trimmed"
 }
 
+internal fun openEmailUri(uriHandler: UriHandler, mailto: String): Boolean =
+    runCatching { uriHandler.openUri(mailto) }.isSuccess
+
 internal fun profileWebsiteUrl(blogUrl: String): String {
     val trimmed = blogUrl.trim()
-    return if (trimmed.startsWith("http")) trimmed else "https://$trimmed"
+    val hasScheme = trimmed.startsWith("http://", ignoreCase = true) ||
+        trimmed.startsWith("https://", ignoreCase = true)
+    return if (hasScheme) trimmed else "https://$trimmed"
 }
 
 internal fun achievementAccessibilityLabel(achievement: Achievement): String {
@@ -612,43 +611,66 @@ fun UserProfileScreen(
                                         }
                                     }
 
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        p.company?.takeIf { it.isNotBlank() }?.let { c ->
-                                            MetaRow(Lucide.Building2, c)
-                                        }
-                                        p.location?.takeIf { it.isNotBlank() }?.let { loc ->
-                                            MetaRow(Lucide.MapPin, loc)
-                                        }
-                                        p.blogUrl?.takeIf { it.isNotBlank() }?.let { blog ->
-                                            val url = profileWebsiteUrl(blog)
-                                            Row(
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                modifier = Modifier
-                                                    .semantics {
-                                                        contentDescription = "${strings.profileWebsiteLabel}: $blog"
-                                                    }
-                                                    .clickable(onClickLabel = strings.openInBrowser) {
-                                                        openUrlInBrowser(url)
-                                                    }
-                                            ) {
-                                                Icon(Lucide.Link2, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                                Spacer(Modifier.width(4.dp))
-                                                Text(blog, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                    val hasMetadata = !p.company.isNullOrBlank() ||
+                                        !p.location.isNullOrBlank() ||
+                                        !p.blogUrl.isNullOrBlank() ||
+                                        !p.email.isNullOrBlank()
+                                    if (hasMetadata) {
+                                        FlowRow(
+                                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            p.company?.takeIf { it.isNotBlank() }?.let { c ->
+                                                MetaRow(Lucide.Building2, c)
                                             }
-                                        }
-                                        if (!p.isOrganization) {
+                                            p.location?.takeIf { it.isNotBlank() }?.let { loc ->
+                                                MetaRow(Lucide.MapPin, loc)
+                                            }
+                                            p.blogUrl?.takeIf { it.isNotBlank() }?.let { blog ->
+                                                val url = profileWebsiteUrl(blog)
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                    modifier = Modifier
+                                                        .clickable(onClickLabel = strings.openInBrowser) {
+                                                            openUrlInBrowser(url)
+                                                        }
+                                                        .clearAndSetSemantics {
+                                                            contentDescription = "${strings.profileWebsiteLabel}: $blog"
+                                                            onClick(label = strings.openInBrowser) {
+                                                                openUrlInBrowser(url)
+                                                                true
+                                                            }
+                                                        }
+                                                ) {
+                                                    Icon(Lucide.Link2, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                                    Text(
+                                                        blog,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
+                                                }
+                                            }
                                             p.email?.takeIf { it.isNotBlank() }?.let { email ->
                                                 val mailto = profileMailtoUri(email)
+                                                val emailColor = if (mailto != null) {
+                                                    MaterialTheme.colorScheme.primary
+                                                } else {
+                                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                                }
                                                 val rowModifier = if (mailto != null) {
                                                     Modifier
-                                                        .semantics {
-                                                            contentDescription = "${strings.profileEmailLabel}: $email"
-                                                        }
                                                         .clickable(onClickLabel = strings.profileSendEmail) {
-                                                            uriHandler.openUri(mailto)
+                                                            openEmailUri(uriHandler, mailto)
+                                                        }
+                                                        .clearAndSetSemantics {
+                                                            contentDescription = "${strings.profileEmailLabel}: $email"
+                                                            onClick(label = strings.profileSendEmail) {
+                                                                openEmailUri(uriHandler, mailto)
+                                                                true
+                                                            }
                                                         }
                                                 } else {
                                                     Modifier
@@ -658,8 +680,14 @@ fun UserProfileScreen(
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                                     modifier = rowModifier
                                                 ) {
-                                                    Icon(Lucide.Mail, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                                    Text(email, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                                    Icon(Lucide.Mail, contentDescription = null, modifier = Modifier.size(14.dp), tint = emailColor)
+                                                    Text(
+                                                        email,
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = emailColor,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis
+                                                    )
                                                 }
                                             }
                                         }
@@ -675,11 +703,15 @@ fun UserProfileScreen(
                                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                         modifier = Modifier
                                                             .fillMaxWidth()
-                                                            .semantics {
-                                                                contentDescription = link.accessibilityLabel
-                                                            }
                                                             .clickable(onClickLabel = strings.openInBrowser) {
                                                                 openUrlInBrowser(link.url)
+                                                            }
+                                                            .clearAndSetSemantics {
+                                                                contentDescription = link.accessibilityLabel
+                                                                onClick(label = strings.openInBrowser) {
+                                                                    openUrlInBrowser(link.url)
+                                                                    true
+                                                                }
                                                             }
                                                             .padding(vertical = 2.dp)
                                                     ) {
@@ -757,12 +789,14 @@ fun UserProfileScreen(
                                                 verticalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
                                                 visibleAchievements.forEach { achievement ->
-                                                    AchievementBadge(
-                                                        achievement = achievement,
-                                                        onError = {
-                                                            failedAchievementUrls = failedAchievementUrls + achievement.imageUrl
-                                                        }
-                                                    )
+                                                    key(achievement.imageUrl, achievement.title) {
+                                                        AchievementBadge(
+                                                            achievement = achievement,
+                                                            onError = {
+                                                                failedAchievementUrls = failedAchievementUrls + achievement.imageUrl
+                                                            }
+                                                        )
+                                                    }
                                                 }
                                             }
                                         }
@@ -1014,16 +1048,32 @@ private fun AchievementBadge(
             .crossfade(false)
             .build()
     }
-    AsyncImage(
-        model = request,
-        contentDescription = achievementAccessibilityLabel(achievement),
-        contentScale = ContentScale.Fit,
-        onError = { onError() },
-        modifier = Modifier
-            .size(40.dp)
-            .clip(MaterialTheme.shapes.small)
-            .background(MaterialTheme.colorScheme.surfaceContainerHighest)
-    )
+    Box(modifier = Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+        AsyncImage(
+            model = request,
+            contentDescription = achievementAccessibilityLabel(achievement),
+            contentScale = ContentScale.Fit,
+            onError = { onError() },
+            modifier = Modifier
+                .size(40.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.surfaceContainerHighest)
+        )
+        val tier = achievement.tier?.trim()?.takeIf { it.isNotEmpty() }
+        if (tier != null) {
+            Text(
+                text = tier,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .clip(CircleShape)
+                    .background(MaterialTheme.colorScheme.primaryContainer)
+                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                    .clearAndSetSemantics {}
+            )
+        }
+    }
 }
 
 @Composable

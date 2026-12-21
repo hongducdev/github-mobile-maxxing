@@ -1984,10 +1984,11 @@ class GitHubRestService(
     }
 
     suspend fun fetchUserProfileRest(login: String): UserProfile {
-        val encodedLogin = login.trim().encodeURLPathPart()
+        val cleanLogin = login.trim().removePrefix("@")
+        val encodedLogin = cleanLogin.encodeURLPathPart()
         val res = httpClient.get("$baseUrl/users/$encodedLogin")
         if (!res.status.isSuccess()) {
-            throw GitHubApiException(res.status.value, "Failed to load user @$login (${res.status.value})")
+            throw GitHubApiException(res.status.value, "Failed to load user @$cleanLogin (${res.status.value})")
         }
         val dto = res.body<RestUserProfileDto>()
         val isOrg = dto.type.equals("Organization", ignoreCase = true)

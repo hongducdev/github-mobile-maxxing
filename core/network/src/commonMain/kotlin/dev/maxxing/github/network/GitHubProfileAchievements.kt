@@ -2,6 +2,7 @@ package dev.maxxing.github.network
 
 import dev.maxxing.github.model.Achievement
 import dev.maxxing.github.model.ProfileHighlightBadge
+import dev.maxxing.github.model.canonicalProfileHighlightId
 import io.ktor.client.HttpClient
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
@@ -36,8 +37,11 @@ private val ACHIEVEMENT_TIER_LABEL_REGEX = Regex(
 )
 private val ACHIEVEMENT_SHORT_TIER_REGEX = Regex(""">\s*(x[0-9]{1,3})\s*<""", RegexOption.IGNORE_CASE)
 private val ACHIEVEMENT_TIER_VALUE_REGEX = Regex("""^x([0-9]{1,3})$""")
+private val ACHIEVEMENT_TIER_IN_TEXT_REGEX = Regex("""\bx([0-9]{1,3})\b""")
 private val HTML_ENTITY_REGEX = Regex("""&(?:#([0-9]{1,7})|#[xX]([0-9A-Fa-f]{1,6})|([A-Za-z]{2,10}));""")
 private val HIGHLIGHTS_HEADING_REGEX = Regex("""<h2\b[^>]*>\s*Highlights\s*</h2>""", RegexOption.IGNORE_CASE)
+private val ANY_H2_START_REGEX = Regex("""<h2\b""", RegexOption.IGNORE_CASE)
+private val MARKDOWN_BODY_START_REGEX = Regex("""<(article|div)\b[^>]*\bmarkdown-body\b[^>]*>""", RegexOption.IGNORE_CASE)
 private val HIGHLIGHT_LABEL_TITLE_REGEX = Regex(
     """title\s*=\s*(?:"Label:\s*([^"]+)"|'Label:\s*([^']+)')""",
     RegexOption.IGNORE_CASE
@@ -71,6 +75,7 @@ internal suspend fun fetchProfileAchievementsHtml(
         withTimeoutOrNull(timeoutMs) {
             val response = httpClient.get(url) {
                 headers[HttpHeaders.Accept] = "text/html,application/xhtml+xml"
+                headers.remove(HttpHeaders.Authorization)
                 headers.remove("X-GitHub-Api-Version")
             }
             if (!response.status.isSuccess()) return@withTimeoutOrNull null
@@ -93,8 +98,8 @@ internal suspend fun parseProfileHtmlOffMain(html: String): ParsedProfileHtml =
 
 internal fun parseProfileHtml(html: String): ParsedProfileHtml =
     ParsedProfileHtml(
-        achievements = parseProfileAchievements(html),
-        highlights = parseProfileHighlights(html)
+        achievements = runCatching { parseProfileAchievements(html) }.getOrDefault(emptyList()),
+        highlights = runCatching { parseProfileHighlights(html) }.getOrDefault(emptyList())
     )
 
 /**
@@ -116,6 +121,7 @@ internal fun parseProfileAchievements(html: String): List<Achievement> {
         }
         val tag = html.substring(imgStart, tagEnd + 1)
         searchFrom = tagEnd + 1
+        if (!tag.contains("achievement-badge-sidebar", ignoreCase = true)) continue
         val attributes = parseHtmlAttributes(tag)
         if (!hasClassToken(attributes["class"].orEmpty(), "achievement-badge-sidebar")) continue
 
@@ -146,25 +152,61 @@ internal fun parseProfileAchievements(html: String): List<Achievement> {
 }
 
 /**
- * Parses the public profile "Highlights" list (Pro, Developer Program Member, GitHub Star, security
- * highlights, etc.). Labels come from the server markup so unknown future highlights still render.
+ * Parses the public profile "Highlights" sidebar list (Pro, Developer Program Member, GitHub Star,
+ * security highlights, etc.). User-authored README headings are rejected; labels come from the
+ * server markup so unknown future highlights still render.
  */
 internal fun parseProfileHighlights(html: String): List<ProfileHighlightBadge> {
     if (html.isBlank() || !html.contains("Highlights", ignoreCase = true)) return emptyList()
-    val heading = HIGHLIGHTS_HEADING_REGEX.find(html) ?: return emptyList()
-    val afterHeading = heading.range.last + 1
-    val section = extractHighlightsSection(html, afterHeading)
+    var searchFrom = 0
+    while (searchFrom < html.length) {
+        val heading = HIGHLIGHTS_HEADING_REGEX.find(html, searchFrom) ?: break
+        searchFrom = heading.range.last + 1
+        val headingStart = heading.range.first
+        val headingTagEnd = html.indexOf('>', headingStart)
+        if (headingTagEnd < 0 || headingTagEnd >= html.length) continue
+        val headingAttributes = parseHtmlAttributes(html.substring(headingStart, headingTagEnd + 1))
+        val headingClasses = headingAttributes["class"].orEmpty()
+        if (hasClassToken(headingClasses, "heading-element") || hasClassToken(headingClasses, "markdown-body")) {
+            continue
+        }
+        if (isInsideMarkdownBody(html, headingStart)) continue
+
+        val afterHeading = heading.range.last + 1
+        val listStart = immediateHighlightsListStart(html, afterHeading)
+        if (listStart != null) {
+            return parseSidebarHighlightList(html, listStart)
+        }
+        val fallback = parseFallbackHighlightTitles(html, afterHeading)
+        if (fallback.isNotEmpty()) return fallback
+    }
+    return emptyList()
+}
+
+private fun immediateHighlightsListStart(html: String, afterHeading: Int): Int? {
+    var index = afterHeading
+    while (index < html.length && html[index].isWhitespace()) index += 1
+    if (!html.regionMatches(index, "<ul", 0, 3, ignoreCase = true)) return null
+    val tagEnd = findTagEnd(html, index)
+    if (tagEnd < 0) return null
+    val attributes = parseHtmlAttributes(html.substring(index, tagEnd + 1))
+    return if (hasClassToken(attributes["class"].orEmpty(), "list-style-none")) index else null
+}
+
+private fun parseSidebarHighlightList(html: String, listStart: Int): List<ProfileHighlightBadge> {
+    val closeList = indexOfIgnoreCase(html, "</ul>", listStart)
+    val sectionEnd = if (closeList > listStart) closeList else minOf(html.length, listStart + 16_000)
+    val section = html.substring(listStart, sectionEnd)
     val results = LinkedHashMap<String, ProfileHighlightBadge>()
 
     fun addLabel(raw: String?) {
         if (results.size >= MAX_PROFILE_HIGHLIGHTS) return
         val label = normalizeHighlightLabel(raw) ?: return
-        val id = canonicalHighlightId(label)
+        val id = canonicalProfileHighlightId(label = label)
         if (id !in results) results[id] = ProfileHighlightBadge(id = id, label = label)
     }
 
     var searchFrom = 0
-    var foundListItem = false
     while (searchFrom < section.length && results.size < MAX_PROFILE_HIGHLIGHTS) {
         val liStart = indexOfIgnoreCase(section, "<li", searchFrom)
         if (liStart < 0) break
@@ -178,55 +220,47 @@ internal fun parseProfileHighlights(html: String): List<ProfileHighlightBadge> {
             searchFrom = liStart + 3
             continue
         }
-        val liEnd = indexOfIgnoreCase(section, "</li>", liTagEnd + 1)
-        val contentEnd = if (liEnd >= 0) liEnd else minOf(section.length, liTagEnd + 1 + 2_048)
+        val liEnd = indexOfIgnoreCase(section, "</li>", liTagEnd + 1).takeIf { it > liTagEnd + 1 }
+        val nextLi = indexOfIgnoreCase(section, "<li", liTagEnd + 1).takeIf { it > liTagEnd + 1 }
+        val contentEnd = listOfNotNull(liEnd, nextLi, section.length)
+            .filter { it > liTagEnd }
+            .minOrNull() ?: section.length
         val content = section.substring(liTagEnd + 1, contentEnd)
-        searchFrom = if (liEnd >= 0) liEnd + 5 else contentEnd
-        foundListItem = true
+        searchFrom = if (liEnd != null && liEnd == contentEnd) liEnd + 5 else contentEnd.coerceAtLeast(liTagEnd + 1)
         addLabel(extractHighlightLabel(content))
-    }
-    if (!foundListItem) {
-        for (match in HIGHLIGHT_LABEL_TITLE_REGEX.findAll(section)) {
-            addLabel(match.groupValues[1].ifEmpty { match.groupValues[2] })
-        }
     }
     return results.values.toList()
 }
 
-internal fun canonicalHighlightId(label: String): String {
-    val normalized = label.trim().lowercase()
-        .replace(Regex("""[^a-z0-9]+"""), " ")
-        .trim()
-        .replace(' ', '_')
-    return when {
-        normalized.isEmpty() -> "highlight"
-        normalized == "pro" || normalized == "github_pro" -> "pro"
-        "developer_program" in normalized || "developerprogram" in normalized -> "developer_program_member"
-        "campus_expert" in normalized || "campusexpert" in normalized -> "campus_expert"
-        "github_star" in normalized || "githubstar" in normalized -> "github_star"
-        "bug_bounty" in normalized || "bugbounty" in normalized -> "security_bug_bounty_hunter"
-        "security_advisory" in normalized || "advisory_credit" in normalized -> "security_advisory_credit"
-        else -> normalized
+private fun parseFallbackHighlightTitles(html: String, afterHeading: Int): List<ProfileHighlightBadge> {
+    val nextH2 = ANY_H2_START_REGEX.find(html, afterHeading)?.range?.first ?: Int.MAX_VALUE
+    val closingDiv = indexOfIgnoreCase(html, "</div>", afterHeading).takeIf { it >= 0 } ?: Int.MAX_VALUE
+    val end = minOf(html.length, afterHeading + 8_000, nextH2, closingDiv)
+    if (end <= afterHeading) return emptyList()
+    val section = html.substring(afterHeading, end)
+    val results = LinkedHashMap<String, ProfileHighlightBadge>()
+    for (match in HIGHLIGHT_LABEL_TITLE_REGEX.findAll(section)) {
+        if (results.size >= MAX_PROFILE_HIGHLIGHTS) break
+        val label = normalizeHighlightLabel(match.groupValues[1].ifEmpty { match.groupValues[2] }) ?: continue
+        val id = canonicalProfileHighlightId(label = label)
+        if (id !in results) results[id] = ProfileHighlightBadge(id = id, label = label)
     }
+    return results.values.toList()
 }
 
-private fun extractHighlightsSection(html: String, afterHeading: Int): String {
-    val ulStart = indexOfIgnoreCase(html, "<ul", afterHeading)
-    if (ulStart >= 0 && ulStart - afterHeading <= 512) {
-        val ulEnd = indexOfIgnoreCase(html, "</ul>", ulStart)
-        return if (ulEnd > ulStart) {
-            html.substring(ulStart, ulEnd)
+private fun isInsideMarkdownBody(html: String, index: Int): Boolean {
+    var inside = false
+    for (match in MARKDOWN_BODY_START_REGEX.findAll(html)) {
+        if (match.range.first >= index) break
+        val tagName = match.groupValues[1].lowercase()
+        val closing = html.lastIndexOf("</$tagName>", startIndex = index, ignoreCase = true)
+        if (closing < match.range.first) {
+            inside = true
         } else {
-            html.substring(ulStart, minOf(html.length, ulStart + 16_000))
+            inside = false
         }
     }
-    val nextHeading = HIGHLIGHTS_HEADING_REGEX.find(html, afterHeading)?.range?.first
-    val end = if (nextHeading != null && nextHeading > afterHeading) {
-        nextHeading
-    } else {
-        minOf(html.length, afterHeading + 8_000)
-    }
-    return html.substring(afterHeading, end)
+    return inside
 }
 
 private fun extractHighlightLabel(content: String): String? {
@@ -290,7 +324,7 @@ internal fun decodeHtmlEntities(input: String): String {
 }
 
 private fun parseAchievementLabel(raw: String): Pair<String, String?> {
-    var text = decodeHtmlEntities(raw).replace(Regex("""\s+"""), " ").trim()
+    var text = decodeHtmlEntities(raw).replace(WHITESPACE_REGEX, " ").trim()
     text = ACHIEVEMENT_PREFIX_REGEX.replaceFirst(text, "").trim()
     val tierMatch = ACHIEVEMENT_TIER_SUFFIX_REGEX.find(text)
     if (tierMatch != null) {
@@ -307,14 +341,14 @@ private fun normalizeAchievementTier(raw: String): String? {
     if (cleaned.isEmpty()) return null
     ACHIEVEMENT_TIER_VALUE_REGEX.find(cleaned)?.let { return "x${it.groupValues[1]}" }
     if (cleaned.all { it.isDigit() } && cleaned.length <= 3) return "x$cleaned"
-    return Regex("""\bx([0-9]{1,3})\b""").find(cleaned)?.let { "x${it.groupValues[1]}" }
+    return ACHIEVEMENT_TIER_IN_TEXT_REGEX.find(cleaned)?.let { "x${it.groupValues[1]}" }
 }
 
 private fun tierFromMarkupAfterTag(html: String, startIndex: Int): String? {
     if (startIndex >= html.length) return null
     val nextCloseAnchor = indexOfIgnoreCase(html, "</a>", startIndex)
     val nextImg = indexOfIgnoreCase(html, "<img", startIndex)
-    val end = listOfNotNull(nextCloseAnchor, nextImg, startIndex + 800)
+    val end = listOfNotNull(nextCloseAnchor, nextImg, minOf(html.length, startIndex + 800))
         .filter { it > startIndex }
         .minOrNull()
         ?: html.length
@@ -339,7 +373,7 @@ private fun parseHtmlAttributes(tag: String): Map<String, String> {
 }
 
 private fun hasClassToken(classAttribute: String, token: String): Boolean =
-    classAttribute.split(Regex("""\s+""")).any { it.equals(token, ignoreCase = true) }
+    classAttribute.split(WHITESPACE_REGEX).any { it.equals(token, ignoreCase = true) }
 
 private fun findTagEnd(html: String, tagStart: Int): Int {
     val limit = minOf(html.length, tagStart + MAX_IMG_TAG_CHARS)
