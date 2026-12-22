@@ -17,6 +17,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
 import io.ktor.serialization.kotlinx.json.json
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -238,18 +240,53 @@ class ProfileAchievementsTest {
         assertFalse(isAllowedAchievementImageUrl("//github.githubassets.com/assets/a.png"))
     }
 
+    private val fullProfileHtml = """
+        <a href="/alice?achievement=quickdraw&amp;tab=achievements">
+          <img src="https://github.githubassets.com/assets/quickdraw-default.png"
+               alt="Achievement: Quickdraw"
+               class="achievement-badge-sidebar" />
+        </a>
+        <a href="/alice?achievement=pull-shark&amp;tab=achievements">
+          <img src="https://github.githubassets.com/assets/pull-shark-silver.png"
+               alt="Achievement: Pull Shark"
+               class="achievement-badge-sidebar" />
+          <span class="Label achievement-tier-label">x3</span>
+        </a>
+        <div class="border-top">
+          <h2 class="h4 mb-2">Highlights</h2>
+          <ul class="list-style-none">
+            <li class="mt-2">
+              <svg class="octicon octicon-star"><path d="M8 0"></path></svg>
+              <span title="Label: Pro" class="Label Label--purple text-uppercase"> Pro </span>
+            </li>
+            <li class="mt-2">
+              <a href="https://docs.github.com/developers/overview/github-developer-program">
+                <svg class="octicon octicon-cpu"><path d="M6 0"></path></svg>
+                Developer Program Member
+              </a>
+            </li>
+          </ul>
+        </div>
+    """.trimIndent()
+
+    private val fullProfileAchievements = listOf(
+        Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png"),
+        Achievement("Pull Shark", "x3", "https://github.githubassets.com/assets/pull-shark-silver.png")
+    )
+
+    private val fullProfileHighlights = listOf(
+        ProfileHighlightBadge("pro", "Pro"),
+        ProfileHighlightBadge("developer_program_member", "Developer Program Member")
+    )
+
     @Test
-    fun fetchesProfileHtmlInParallelWithGraphQlAndCachesAchievements() = runTest {
-        val graphQlStarted = CompletableDeferred<Unit>()
-        val htmlStarted = CompletableDeferred<Unit>()
+    fun profileLoadDoesNotWaitForHtmlAndAchievementsLoadSeparately() = runTest {
         var htmlRequests = 0
         var graphQlRequests = 0
         val engine = MockEngine { request ->
             when (request.url.encodedPath) {
                 "/graphql" -> {
                     graphQlRequests += 1
-                    graphQlStarted.complete(Unit)
-                    htmlStarted.await()
                     respond(
                         content = profileJson("alice"),
                         status = HttpStatusCode.OK,
@@ -258,37 +295,8 @@ class ProfileAchievementsTest {
                 }
                 "/alice" -> {
                     htmlRequests += 1
-                    htmlStarted.complete(Unit)
-                    graphQlStarted.await()
                     respond(
-                        content = """
-                            <a href="/alice?achievement=quickdraw&amp;tab=achievements">
-                              <img src="https://github.githubassets.com/assets/quickdraw-default.png"
-                                   alt="Achievement: Quickdraw"
-                                   class="achievement-badge-sidebar" />
-                            </a>
-                            <a href="/alice?achievement=pull-shark&amp;tab=achievements">
-                              <img src="https://github.githubassets.com/assets/pull-shark-silver.png"
-                                   alt="Achievement: Pull Shark"
-                                   class="achievement-badge-sidebar" />
-                              <span class="Label achievement-tier-label">x3</span>
-                            </a>
-                            <div class="border-top">
-                              <h2 class="h4 mb-2">Highlights</h2>
-                              <ul class="list-style-none">
-                                <li class="mt-2">
-                                  <svg class="octicon octicon-star"><path d="M8 0"></path></svg>
-                                  <span title="Label: Pro" class="Label Label--purple text-uppercase"> Pro </span>
-                                </li>
-                                <li class="mt-2">
-                                  <a href="https://docs.github.com/developers/overview/github-developer-program">
-                                    <svg class="octicon octicon-cpu"><path d="M6 0"></path></svg>
-                                    Developer Program Member
-                                  </a>
-                                </li>
-                              </ul>
-                            </div>
-                        """.trimIndent(),
+                        content = fullProfileHtml,
                         status = HttpStatusCode.OK,
                         headers = headersOf(HttpHeaders.ContentType, "text/html")
                     )
@@ -303,26 +311,25 @@ class ProfileAchievementsTest {
         }
 
         assertEquals("Alice", profile.name)
-        assertEquals(
-            listOf(
-                Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png"),
-                Achievement("Pull Shark", "x3", "https://github.githubassets.com/assets/pull-shark-silver.png")
-            ),
-            profile.achievements
-        )
-        assertEquals(
-            listOf(
-                ProfileHighlightBadge("pro", "Pro"),
-                ProfileHighlightBadge("developer_program_member", "Developer Program Member")
-            ),
-            profile.highlightBadges
-        )
+        assertTrue(profile.achievements.isEmpty())
+        assertTrue(profile.highlightBadges.isEmpty())
         assertEquals(1, graphQlRequests)
+        assertEquals(0, htmlRequests)
+
+        val enriched = withContext(Dispatchers.Default) {
+            withTimeout(5_000) { repo.loadUserProfileAchievements("alice").getOrThrow() }
+        }
+        assertEquals(fullProfileAchievements, enriched.achievements)
+        assertEquals(fullProfileHighlights, enriched.highlightBadges)
         assertEquals(1, htmlRequests)
 
+        // Successful HTML results are cached and merged into later profile reads with no extra request.
         val cached = repo.getUserProfile("alice").getOrThrow()
-        assertEquals(profile.achievements, cached.achievements)
-        assertEquals(profile.highlightBadges, cached.highlightBadges)
+        assertEquals(fullProfileAchievements, cached.achievements)
+        assertEquals(fullProfileHighlights, cached.highlightBadges)
+        assertEquals(fullProfileAchievements, repo.peekUserProfile("alice")?.achievements)
+        val normalizedCacheHit = repo.loadUserProfileAchievements("@ALICE").getOrThrow()
+        assertEquals(fullProfileAchievements, normalizedCacheHit.achievements)
         assertEquals(1, graphQlRequests)
         assertEquals(1, htmlRequests)
     }
@@ -564,53 +571,9 @@ class ProfileAchievementsTest {
     }
 
     @Test
-    fun rateLimitedProfileHtmlReturnsEmptyAchievementsAndProfileSucceeds() = runTest {
-        val engine = MockEngine { request ->
-            when (request.url.encodedPath) {
-                "/graphql" -> respond(
-                    content = profileJson("alice"),
-                    status = HttpStatusCode.OK,
-                    headers = headersOf(HttpHeaders.ContentType, "application/json")
-                )
-                "/alice" -> respond(
-                    content = "rate limited",
-                    status = HttpStatusCode.TooManyRequests,
-                    headers = headersOf(HttpHeaders.ContentType, "text/plain")
-                )
-                else -> error("Unexpected path: ${request.url.encodedPath}")
-            }
-        }
-        val repo = createRepository(engine)
-
-        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
-
-        assertEquals("Alice", profile.name)
-        assertTrue(profile.achievements.isEmpty())
-    }
-
-    @Test
-    fun htmlRequestFailureReturnsEmptyAchievementsAndProfileSucceeds() = runTest {
-        val engine = MockEngine { request ->
-            when (request.url.encodedPath) {
-                "/graphql" -> respond(
-                    content = profileJson("alice"),
-                    status = HttpStatusCode.OK,
-                    headers = headersOf(HttpHeaders.ContentType, "application/json")
-                )
-                "/alice" -> throw IllegalStateException("connection reset")
-                else -> error("Unexpected path: ${request.url.encodedPath}")
-            }
-        }
-        val repo = createRepository(engine)
-
-        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
-
-        assertEquals("Alice", profile.name)
-        assertTrue(profile.achievements.isEmpty())
-    }
-
-    @Test
-    fun htmlRequestTimeoutReturnsEmptyAchievementsAndProfileStillSucceeds() = runTest {
+    fun transientHtmlFailureIsNotCachedAndRetriesOnNextLoad() = runTest {
+        var htmlMode = "rate-limit"
+        var htmlRequests = 0
         val engine = MockEngine { request ->
             when (request.url.encodedPath) {
                 "/graphql" -> respond(
@@ -619,23 +582,123 @@ class ProfileAchievementsTest {
                     headers = headersOf(HttpHeaders.ContentType, "application/json")
                 )
                 "/alice" -> {
-                    delay(10_000)
-                    respond(
-                        content = "<html></html>",
-                        status = HttpStatusCode.OK,
-                        headers = headersOf(HttpHeaders.ContentType, "text/html")
-                    )
+                    htmlRequests += 1
+                    when (htmlMode) {
+                        "rate-limit" -> respond(
+                            content = "rate limited",
+                            status = HttpStatusCode.TooManyRequests,
+                            headers = headersOf(HttpHeaders.ContentType, "text/plain")
+                        )
+                        "exception" -> throw IllegalStateException("connection reset")
+                        else -> respond(
+                            content = fullProfileHtml,
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "text/html")
+                        )
+                    }
                 }
                 else -> error("Unexpected path: ${request.url.encodedPath}")
             }
         }
-        val repo = createRepository(engine, timeoutMs = 50)
+        val repo = createRepository(engine)
 
-        val profile = repo.getUserProfile("alice").getOrThrow()
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
+        assertEquals("Alice", profile.name)
+        assertTrue(profile.achievements.isEmpty())
+        assertEquals(0, htmlRequests)
+
+        assertTrue(withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice") }.isFailure)
+        assertEquals(1, htmlRequests)
+        assertTrue(repo.getUserProfile("alice").getOrThrow().achievements.isEmpty())
+
+        htmlMode = "exception"
+        assertTrue(withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice") }.isFailure)
+        assertEquals(2, htmlRequests)
+
+        htmlMode = "ok"
+        val recovered = withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice").getOrThrow() }
+        assertEquals(fullProfileAchievements, recovered.achievements)
+        assertEquals(fullProfileHighlights, recovered.highlightBadges)
+        assertEquals(3, htmlRequests)
+    }
+
+    @Test
+    fun htmlRequestTimeoutDoesNotBlockProfileAndRetriesLater() = runTest {
+        var htmlMode = "timeout"
+        var htmlRequests = 0
+        val engine = MockEngine { request ->
+            when (request.url.encodedPath) {
+                "/graphql" -> respond(
+                    content = profileJson("alice"),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                "/alice" -> {
+                    htmlRequests += 1
+                    if (htmlMode == "timeout") {
+                        delay(10_000)
+                        respond(
+                            content = "<html></html>",
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "text/html")
+                        )
+                    } else {
+                        respond(
+                            content = fullProfileHtml,
+                            status = HttpStatusCode.OK,
+                            headers = headersOf(HttpHeaders.ContentType, "text/html")
+                        )
+                    }
+                }
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine, timeoutMs = 100)
+
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
 
         assertEquals("Alice", profile.name)
         assertTrue(profile.achievements.isEmpty())
-        assertEquals(50L, testScheduler.currentTime)
+        assertEquals(0, htmlRequests)
+
+        val timedOut = withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice") }
+        assertTrue(timedOut.isFailure)
+        assertEquals(1, htmlRequests)
+        assertEquals("Alice", withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow().name })
+
+        htmlMode = "ok"
+        val recovered = withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice").getOrThrow() }
+        assertEquals(fullProfileAchievements, recovered.achievements)
+        assertEquals(fullProfileHighlights, recovered.highlightBadges)
+        assertEquals(2, htmlRequests)
+    }
+
+    @Test
+    fun unclosedInnerDivInsideMarkdownBodyDoesNotHideSidebarHighlights() {
+        val html = """
+            <article class="markdown-body entry-content">
+              <div class="readme-block">
+                <h2>Highlights</h2>
+                <ul class="list-style-none">
+                  <li><span title="Label: Pro">Pro</span></li>
+                </ul>
+            </article>
+            <aside class="sidebar">
+              <h2>Highlights</h2>
+              <ul class="list-style-none">
+                <li><span title="Label: GitHub Star">GitHub Star</span></li>
+                <li><span title="Label: Pro">Pro</span></li>
+              </ul>
+            </aside>
+        """.trimIndent()
+
+        assertEquals(
+            listOf(
+                ProfileHighlightBadge("github_star", "GitHub Star"),
+                ProfileHighlightBadge("pro", "Pro")
+            ),
+            parseProfileHighlights(html)
+        )
     }
 
     @Test
@@ -658,6 +721,117 @@ class ProfileAchievementsTest {
         val timeoutStart = testScheduler.currentTime
         assertNull(fetchProfileAchievementsHtml(http, "alice", timeoutMs = 30))
         assertEquals(timeoutStart + 30L, testScheduler.currentTime)
+    }
+
+    @Test
+    fun directHtmlFetchRejectsDeclaredContentLengthOverCap() = runTest {
+        val engine = MockEngine { _ ->
+            respond(
+                content = "<html></html>",
+                status = HttpStatusCode.OK,
+                headers = headersOf(
+                    HttpHeaders.ContentType to listOf("text/html"),
+                    HttpHeaders.ContentLength to listOf("1001")
+                )
+            )
+        }
+        val http = createClient(engine)
+
+        withContext(Dispatchers.Default) {
+            assertNull(fetchProfileAchievementsHtml(http, "alice", timeoutMs = 1_000, maxChars = 1_000))
+        }
+
+        val atCapEngine = MockEngine { _ ->
+            respond(
+                content = "0123456789",
+                status = HttpStatusCode.OK,
+                headers = headersOf(
+                    HttpHeaders.ContentType to listOf("text/html"),
+                    HttpHeaders.ContentLength to listOf("10")
+                )
+            )
+        }
+        withContext(Dispatchers.Default) {
+            assertEquals(
+                "0123456789",
+                fetchProfileAchievementsHtml(createClient(atCapEngine), "alice", timeoutMs = 1_000, maxChars = 10)
+            )
+        }
+    }
+
+    @Test
+    fun directHtmlFetchEnforcesCharCapIncrementallyWithoutContentLength() = runTest {
+        fun streamingEngine(chunks: List<ByteArray>): MockEngine = MockEngine { _ ->
+            val channel = ByteChannel()
+            for (chunk in chunks) {
+                channel.writeFully(chunk)
+                channel.flush()
+            }
+            channel.flushAndClose()
+            respond(
+                content = channel,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/html")
+            )
+        }
+
+        val exact = "0123456789".encodeToByteArray()
+        val exactText = withContext(Dispatchers.Default) {
+            fetchProfileAchievementsHtml(
+                createClient(streamingEngine(listOf(exact.copyOfRange(0, 4), exact.copyOfRange(4, exact.size)))),
+                "alice",
+                timeoutMs = 1_000,
+                maxChars = 10
+            )
+        }
+        assertEquals("0123456789", exactText)
+
+        val over = "0123456789A".encodeToByteArray()
+        val overText = withContext(Dispatchers.Default) {
+            fetchProfileAchievementsHtml(
+                createClient(streamingEngine(listOf(over.copyOfRange(0, 5), over.copyOfRange(5, over.size)))),
+                "alice",
+                timeoutMs = 1_000,
+                maxChars = 10
+            )
+        }
+        assertNull(overText)
+    }
+
+    @Test
+    fun directHtmlFetchDecodesUtf8SplitAcrossStreamChunks() = runTest {
+        val payload = "<p>日本語✓🚀</p>"
+        val bytes = payload.encodeToByteArray()
+        val chunkSizes = listOf(1, 2, 3, 1, 4, 2, 3)
+        val chunks = mutableListOf<ByteArray>()
+        var offset = 0
+        var index = 0
+        while (offset < bytes.size) {
+            val size = minOf(chunkSizes[index % chunkSizes.size], bytes.size - offset)
+            chunks += bytes.copyOfRange(offset, offset + size)
+            offset += size
+            index++
+        }
+        val engine = MockEngine { _ ->
+            val channel = ByteChannel()
+            for (chunk in chunks) {
+                channel.writeFully(chunk)
+                channel.flush()
+            }
+            channel.flushAndClose()
+            respond(
+                content = channel,
+                status = HttpStatusCode.OK,
+                headers = headersOf(HttpHeaders.ContentType, "text/html")
+            )
+        }
+
+        assertEquals(
+            payload,
+            withContext(Dispatchers.Default) {
+                fetchProfileAchievementsHtml(createClient(engine), "alice", timeoutMs = 1_000, maxChars = 1_024)
+            }
+        )
     }
 
     @Test
@@ -696,7 +870,10 @@ class ProfileAchievementsTest {
         val http = GitHubNetworkConfig(sessionManager).createHttpClient(engine)
         val repo = GitHubRepository(sessionManager = sessionManager, httpClient = http)
 
-        withContext(Dispatchers.Default) { repo.getUserProfile("alice").getOrThrow() }
+        withContext(Dispatchers.Default) {
+            repo.getUserProfile("alice").getOrThrow()
+            repo.loadUserProfileAchievements("alice").getOrThrow()
+        }
 
         assertEquals("Bearer tok_achievements", graphQlAuthorization)
         assertEquals("2022-11-28", graphQlApiVersion)
@@ -706,9 +883,11 @@ class ProfileAchievementsTest {
     }
 
     @Test
-    fun concurrentProfileLoadsShareOneGraphQlAndOneHtmlRequest() = runTest {
+    fun concurrentProfileLoadsShareOneGraphQlAndConcurrentAchievementLoadsShareOneHtmlRequest() = runTest {
         val graphQlStarted = CompletableDeferred<Unit>()
         val releaseGraphQl = CompletableDeferred<Unit>()
+        val htmlStarted = CompletableDeferred<Unit>()
+        val releaseHtml = CompletableDeferred<Unit>()
         var graphQlRequests = 0
         var htmlRequests = 0
         val engine = MockEngine { request ->
@@ -725,6 +904,8 @@ class ProfileAchievementsTest {
                 }
                 "/torvalds" -> {
                     htmlRequests += 1
+                    htmlStarted.complete(Unit)
+                    releaseHtml.await()
                     respond(
                         content = """
                             <img src="https://github.githubassets.com/assets/quickdraw-default.png"
@@ -748,13 +929,21 @@ class ProfileAchievementsTest {
             releaseGraphQl.complete(Unit)
             val firstProfile = first.await().getOrThrow()
             val secondProfile = second.await().getOrThrow()
-
             assertEquals("Linus", firstProfile.name)
-            assertEquals(firstProfile.achievements, secondProfile.achievements)
-            assertEquals(
-                listOf(Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")),
-                firstProfile.achievements
+            assertEquals("Linus", secondProfile.name)
+            assertTrue(firstProfile.achievements.isEmpty())
+            assertEquals(0, htmlRequests)
+
+            val firstEnriched = async { repo.loadUserProfileAchievements("Torvalds") }
+            val secondEnriched = async { repo.loadUserProfileAchievements("@torvalds") }
+            htmlStarted.await()
+            delay(50)
+            releaseHtml.complete(Unit)
+            val expected = listOf(
+                Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")
             )
+            assertEquals(expected, firstEnriched.await().getOrThrow().achievements)
+            assertEquals(expected, secondEnriched.await().getOrThrow().achievements)
         }
         assertEquals(1, graphQlRequests)
         assertEquals(1, htmlRequests)
@@ -796,18 +985,110 @@ class ProfileAchievementsTest {
 
         assertEquals("torvalds", profile.login)
         assertEquals(1, graphQlRequests)
-        assertEquals(1, htmlRequests)
+        assertEquals(0, htmlRequests)
         assertNotNull(repo.peekUserProfile("torvalds"))
         assertNotNull(repo.peekUserProfile("@TORVALDS"))
+
+        val enriched = withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("@torvalds").getOrThrow() }
+        assertEquals("torvalds", enriched.login)
+        assertEquals(1, htmlRequests)
 
         val cached = withContext(Dispatchers.Default) { repo.getUserProfile("@torvalds").getOrThrow() }
         assertEquals("torvalds", cached.login)
         assertEquals(1, graphQlRequests)
         assertEquals(1, htmlRequests)
 
+        repo.clearMemoryCaches()
+        assertNull(repo.peekUserProfile("torvalds"))
+        withContext(Dispatchers.Default) {
+            repo.getUserProfile("torvalds").getOrThrow()
+            repo.loadUserProfileAchievements("torvalds").getOrThrow()
+        }
+        assertEquals(2, graphQlRequests)
+        assertEquals(2, htmlRequests)
+
         repo.setFollowingUser("@TORVALDS", follow = true).getOrThrow()
         assertNull(repo.peekUserProfile("torvalds"))
         assertTrue(paths.values().any { it.equals("/user/following/torvalds", ignoreCase = true) })
+    }
+
+    @Test
+    fun organizationProfileNeverRequestsHtmlOrRestFallback() = runTest {
+        val paths = TestRequestLog()
+        val engine = MockEngine { request ->
+            paths.record(request.url.encodedPath)
+            when (request.url.encodedPath) {
+                "/graphql" -> respond(
+                    content = """
+                        {
+                          "data": {
+                            "user": null,
+                            "organization": {
+                              "login": "JetBrains",
+                              "name": "JetBrains",
+                              "avatarUrl": "https://avatars/jb.png",
+                              "url": "https://github.com/JetBrains",
+                              "repositories": { "totalCount": 400 }
+                            }
+                          }
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val profile = withContext(Dispatchers.Default) { repo.getUserProfile("JetBrains").getOrThrow() }
+        assertTrue(profile.isOrganization)
+        val loaded = withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("JetBrains").getOrThrow() }
+        assertTrue(loaded.isOrganization)
+        assertTrue(loaded.achievements.isEmpty())
+        assertTrue(loaded.highlightBadges.isEmpty())
+        assertEquals(listOf("/graphql"), paths.values())
+    }
+
+    @Test
+    fun unknownLoginSkipsRestFallbackAndHtmlRequests() = runTest {
+        val paths = TestRequestLog()
+        val engine = MockEngine { request ->
+            paths.record(request.url.encodedPath)
+            when (request.url.encodedPath) {
+                "/graphql" -> respond(
+                    content = """
+                        {
+                          "data": { "user": null, "organization": null },
+                          "errors": [
+                            {
+                              "type": "NOT_FOUND",
+                              "path": ["user"],
+                              "message": "Could not resolve to a User with the login of 'ghost'."
+                            },
+                            {
+                              "type": "NOT_FOUND",
+                              "path": ["organization"],
+                              "message": "Could not resolve to an Organization with the login of 'ghost'."
+                            }
+                          ]
+                        }
+                    """.trimIndent(),
+                    status = HttpStatusCode.OK,
+                    headers = headersOf(HttpHeaders.ContentType, "application/json")
+                )
+                else -> error("Unexpected path: ${request.url.encodedPath}")
+            }
+        }
+        val repo = createRepository(engine)
+
+        val failure = withContext(Dispatchers.Default) { repo.getUserProfile("ghost").exceptionOrNull() }
+        assertTrue(failure is GitHubApiException)
+        assertEquals(404, failure.statusCode)
+        assertEquals(listOf("/graphql"), paths.values())
+
+        assertTrue(withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("ghost") }.isFailure)
+        assertTrue(paths.values().all { it == "/graphql" })
     }
 
     @Test
@@ -849,8 +1130,10 @@ class ProfileAchievementsTest {
         val repo = GitHubRepository(sessionManager = sessionManager, httpClient = http)
 
         val profile = repo.getUserProfile("gitea-user").getOrThrow()
+        val loaded = repo.loadUserProfileAchievements("gitea-user").getOrThrow()
 
         assertEquals("Gitea User", profile.name)
+        assertEquals("Gitea User", loaded.name)
         assertEquals(12, profile.followersCount)
         assertTrue(profile.achievements.isEmpty())
         assertTrue(profile.highlightBadges.isEmpty())
@@ -885,9 +1168,12 @@ class ProfileAchievementsTest {
         val repo = GitHubRepository(sessionManager = sessionManager, httpClient = http)
 
         val profile = repo.getUserProfile("someone").getOrThrow()
+        val loaded = repo.loadUserProfileAchievements("someone").getOrThrow()
 
         assertEquals("someone", profile.login)
+        assertEquals("someone", loaded.login)
         assertTrue(profile.achievements.isEmpty())
+        assertTrue(loaded.achievements.isEmpty())
         assertTrue(requestedUrls.values().isEmpty())
     }
 }

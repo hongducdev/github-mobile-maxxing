@@ -179,12 +179,17 @@ class UserProfileGraphQlTest {
             profile.socialAccounts.map { it.displayName }
         )
         assertEquals("https://bsky.app/profile/torvalds", profile.socialAccounts[3].url)
+        assertTrue(profile.achievements.isEmpty())
+
+        val enriched = withContext(Dispatchers.Default) {
+            repo.loadUserProfileAchievements("torvalds").getOrThrow()
+        }
         assertEquals(
             listOf(
                 Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png"),
                 Achievement("Pull Shark", "x3", "https://github.githubassets.com/assets/pull-shark-silver.png")
             ),
-            profile.achievements
+            enriched.achievements
         )
     }
 
@@ -263,8 +268,13 @@ class UserProfileGraphQlTest {
         val profile = loadProfile(repo, "@alice")
 
         assertEquals("alice", profile.login)
+        val beforeAchievements = paths.values()
+        assertTrue("/users/alice" in beforeAchievements)
+        assertTrue("/graphql" in beforeAchievements)
+        assertTrue(beforeAchievements.none { it.contains("%40", ignoreCase = true) })
+
+        withContext(Dispatchers.Default) { repo.loadUserProfileAchievements("alice").getOrThrow() }
         val recordedPaths = paths.values()
-        assertTrue("/users/alice" in recordedPaths)
         assertTrue("/alice" in recordedPaths)
         assertTrue(recordedPaths.none { it.contains("%40", ignoreCase = true) })
     }
@@ -327,7 +337,7 @@ class UserProfileGraphQlTest {
         val profile = loadProfile(repo, "alice")
 
         assertEquals(
-            listOf("/alice", "/graphql", "/user/following/alice", "/users/alice"),
+            listOf("/graphql", "/user/following/alice", "/users/alice"),
             paths.values().sorted()
         )
         assertEquals("alice", profile.login)
@@ -344,9 +354,18 @@ class UserProfileGraphQlTest {
         assertFalse(profile.isDeveloperProgramMember)
         assertFalse(profile.isCampusExpert)
         assertFalse(profile.isGitHubStar)
+        assertTrue(profile.achievements.isEmpty())
+
+        val enriched = withContext(Dispatchers.Default) {
+            repo.loadUserProfileAchievements("alice").getOrThrow()
+        }
         assertEquals(
             listOf(Achievement("Quickdraw", null, "https://github.githubassets.com/assets/quickdraw-default.png")),
-            profile.achievements
+            enriched.achievements
+        )
+        assertEquals(
+            listOf("/alice", "/graphql", "/user/following/alice", "/users/alice"),
+            paths.values().sorted()
         )
     }
 
@@ -380,7 +399,7 @@ class UserProfileGraphQlTest {
         val profile = loadProfile(repo, "bob")
 
         assertEquals(
-            listOf("/bob", "/graphql", "/user/following/bob", "/users/bob"),
+            listOf("/graphql", "/user/following/bob", "/users/bob"),
             paths.values().sorted()
         )
         assertEquals("Bob", profile.name)
@@ -389,6 +408,15 @@ class UserProfileGraphQlTest {
         assertFalse(profile.viewerIsFollowing)
         assertTrue(profile.socialAccounts.isEmpty())
         assertTrue(profile.achievements.isEmpty())
+
+        val enriched = withContext(Dispatchers.Default) {
+            repo.loadUserProfileAchievements("bob").getOrThrow()
+        }
+        assertTrue(enriched.achievements.isEmpty())
+        assertEquals(
+            listOf("/bob", "/graphql", "/user/following/bob", "/users/bob"),
+            paths.values().sorted()
+        )
     }
 
     @Test
@@ -440,8 +468,8 @@ class UserProfileGraphQlTest {
         val profile = loadProfile(repo, "JetBrains")
 
         val recordedPaths = paths.values()
-        assertTrue("/graphql" in recordedPaths)
-        assertTrue(recordedPaths.all { it == "/graphql" || it == "/JetBrains" })
+        assertEquals(listOf("/graphql"), recordedPaths)
+        assertFalse("/JetBrains" in recordedPaths)
         assertFalse("/users/JetBrains" in recordedPaths)
         assertFalse("/user/following/JetBrains" in recordedPaths)
         assertEquals("JetBrains", profile.login)
@@ -457,16 +485,25 @@ class UserProfileGraphQlTest {
         assertTrue(profile.socialAccounts.isEmpty())
         assertFalse(profile.isDeveloperProgramMember)
         assertTrue(profile.achievements.isEmpty())
+
+        val loaded = withContext(Dispatchers.Default) {
+            repo.loadUserProfileAchievements("JetBrains").getOrThrow()
+        }
+        assertTrue(loaded.isOrganization)
+        assertTrue(loaded.achievements.isEmpty())
+        assertEquals(listOf("/graphql"), paths.values())
     }
 
     @Test
-    fun graphQlCancellationPropagatesWithoutRestFallback() = runTest {
+    fun graphQlCancellationPropagatesWithoutRestOrHtmlFallback() = runTest {
         var restCalled = false
+        var htmlCalled = false
         val engine = MockEngine { request ->
             if (request.method == HttpMethod.Post && request.url.encodedPath == "/graphql") {
                 throw CancellationException("cancelled while loading profile")
             }
             if (request.url.encodedPath == "/alice") {
+                htmlCalled = true
                 respond(
                     content = "<html></html>",
                     status = HttpStatusCode.OK,
@@ -488,6 +525,7 @@ class UserProfileGraphQlTest {
 
         assertNotNull(caughtCancellation)
         assertFalse(restCalled)
+        assertFalse(htmlCalled)
     }
 
     @Test

@@ -767,7 +767,10 @@ primaryFontLabel	Primary Font
 privateBadge	Private
 privateRepo	Private repository
 profileEmailLabel	Email
+profileEmailOpenFailed	Couldn't open email app
 profileFollowersCount	7301 followers
+profileFollowersCountOne	7301 follower
+profileFollowersCountOther	7301 followers
 profileFollowingCount	7301 following
 profileHighlightCampusExpert	Campus Expert
 profileHighlightDeveloperProgram	Developer Program Member

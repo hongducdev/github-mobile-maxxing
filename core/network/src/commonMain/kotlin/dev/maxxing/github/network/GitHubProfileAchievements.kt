@@ -4,16 +4,20 @@ import dev.maxxing.github.model.Achievement
 import dev.maxxing.github.model.ProfileHighlightBadge
 import dev.maxxing.github.model.canonicalProfileHighlightId
 import io.ktor.client.HttpClient
-import io.ktor.client.request.get
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.request.prepareGet
+import io.ktor.client.statement.HttpResponse
+import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.DEFAULT_PORT
 import io.ktor.http.HttpHeaders
 import io.ktor.http.URLProtocol
 import io.ktor.http.Url
 import io.ktor.http.encodeURLPathPart
 import io.ktor.http.isSuccess
+import io.ktor.utils.io.readAvailable
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -21,6 +25,7 @@ internal const val PROFILE_ACHIEVEMENTS_TIMEOUT_MS = 5_000L
 
 private const val PROFILE_ACHIEVEMENTS_WEB_BASE_URL = "https://github.com"
 private const val MAX_ACHIEVEMENT_HTML_CHARS = 4 * 1024 * 1024
+private const val PROFILE_HTML_READ_BUFFER_BYTES = 8 * 1024
 private const val MAX_PROFILE_ACHIEVEMENTS = 50
 private const val MAX_PROFILE_HIGHLIGHTS = 50
 private const val MAX_IMG_TAG_CHARS = 2_048
@@ -62,33 +67,73 @@ internal data class ParsedProfileHtml(
  * Fetches the public GitHub profile HTML used for sidebar achievements and the Highlights section.
  * Returns null on any failure, non-success status, rate limit, timeout or oversized response so
  * callers can simply keep empty lists.
+ *
+ * The body is decoded incrementally and the limit is enforced while streaming, so a chunked or
+ * compressed response without `Content-Length` is bounded without reading it into memory first.
  */
 internal suspend fun fetchProfileAchievementsHtml(
     httpClient: HttpClient,
     login: String,
-    timeoutMs: Long = PROFILE_ACHIEVEMENTS_TIMEOUT_MS
+    timeoutMs: Long = PROFILE_ACHIEVEMENTS_TIMEOUT_MS,
+    maxChars: Int = MAX_ACHIEVEMENT_HTML_CHARS
 ): String? {
+    require(maxChars > 0) { "maxChars must be positive" }
     val cleanLogin = login.trim().removePrefix("@")
     if (cleanLogin.isEmpty()) return null
     val url = "$PROFILE_ACHIEVEMENTS_WEB_BASE_URL/${cleanLogin.encodeURLPathPart()}"
     return try {
         withTimeoutOrNull(timeoutMs) {
-            val response = httpClient.get(url) {
+            httpClient.prepareGet(url) {
                 headers[HttpHeaders.Accept] = "text/html,application/xhtml+xml"
                 headers.remove(HttpHeaders.Authorization)
                 headers.remove("X-GitHub-Api-Version")
+            }.execute { response ->
+                if (!response.status.isSuccess()) return@execute null
+                val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
+                if (declaredLength != null && declaredLength > maxChars.toLong()) return@execute null
+                readBoundedProfileHtml(response, maxChars)
             }
-            if (!response.status.isSuccess()) return@withTimeoutOrNull null
-            val declaredLength = response.headers[HttpHeaders.ContentLength]?.toLongOrNull()
-            if (declaredLength != null && declaredLength > MAX_ACHIEVEMENT_HTML_CHARS) return@withTimeoutOrNull null
-            val body = response.bodyAsText()
-            if (body.length > MAX_ACHIEVEMENT_HTML_CHARS) null else body
         }
     } catch (e: CancellationException) {
         throw e
     } catch (_: Exception) {
         null
     }
+}
+
+private suspend fun readBoundedProfileHtml(response: HttpResponse, maxChars: Int): String? {
+    val channel = response.bodyAsChannel()
+    val buffer = ByteArray(PROFILE_HTML_READ_BUFFER_BYTES)
+    val decoder = Utf8ChunkDecoder()
+    val html = StringBuilder()
+    var exceeded = false
+    fun appendChunk(chunk: String) {
+        if (exceeded || chunk.isEmpty()) return
+        if (html.length + chunk.length > maxChars) {
+            exceeded = true
+        } else {
+            html.append(chunk)
+        }
+    }
+    try {
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val read = channel.readAvailable(buffer, 0, buffer.size)
+            if (read < 0) break
+            if (read == 0) continue
+            decoder.feed(buffer, read, ::appendChunk)
+            if (exceeded) {
+                channel.cancel(CancellationException("Profile HTML exceeded size limit"))
+                return null
+            }
+        }
+        decoder.finish(::appendChunk)
+    } catch (cause: Throwable) {
+        // Release the body channel immediately; `HttpStatement.execute` also cleans up the response.
+        channel.cancel(cause)
+        throw cause
+    }
+    return if (exceeded) null else html.toString()
 }
 
 internal suspend fun parseProfileHtmlOffMain(html: String): ParsedProfileHtml =
@@ -158,6 +203,7 @@ internal fun parseProfileAchievements(html: String): List<Achievement> {
  */
 internal fun parseProfileHighlights(html: String): List<ProfileHighlightBadge> {
     if (html.isBlank() || !html.contains("Highlights", ignoreCase = true)) return emptyList()
+    val markdownRanges = markdownBodyRanges(html)
     var searchFrom = 0
     while (searchFrom < html.length) {
         val heading = HIGHLIGHTS_HEADING_REGEX.find(html, searchFrom) ?: break
@@ -170,7 +216,7 @@ internal fun parseProfileHighlights(html: String): List<ProfileHighlightBadge> {
         if (hasClassToken(headingClasses, "heading-element") || hasClassToken(headingClasses, "markdown-body")) {
             continue
         }
-        if (isInsideMarkdownBody(html, headingStart)) continue
+        if (markdownRanges.any { headingStart in it }) continue
 
         val afterHeading = heading.range.last + 1
         val listStart = immediateHighlightsListStart(html, afterHeading)
@@ -248,21 +294,41 @@ private fun parseFallbackHighlightTitles(html: String, afterHeading: Int): List<
     return results.values.toList()
 }
 
-private fun isInsideMarkdownBody(html: String, index: Int): Boolean {
-    val openContainers = ArrayDeque<Pair<String, Boolean>>()
+/**
+ * Character ranges covered by `class="markdown-body"` containers, computed in one pass over the HTML.
+ *
+ * Closing tags pop through the nearest matching open tag, so an unclosed inner `<div>` inside a README
+ * cannot leave the surrounding `<article class="markdown-body">` open and hide the sidebar Highlights.
+ */
+private fun markdownBodyRanges(html: String): List<IntRange> {
+    val ranges = ArrayList<IntRange>()
+    val open = ArrayDeque<Pair<String, Int>>()
     for (match in HTML_CONTAINER_TAG_REGEX.findAll(html)) {
-        if (match.range.first >= index) break
         if (match.value.endsWith("/>")) continue
         val tagName = match.groupValues[2].lowercase()
         if (match.groupValues[1].isEmpty()) {
             val attributes = parseHtmlAttributes(match.value)
-            val isMarkdown = hasClassToken(attributes["class"].orEmpty(), "markdown-body")
-            openContainers.addLast(tagName to isMarkdown)
-        } else if (openContainers.lastOrNull()?.first == tagName) {
-            openContainers.removeLast()
+            val markdownStart = if (hasClassToken(attributes["class"].orEmpty(), "markdown-body")) {
+                match.range.first
+            } else {
+                -1
+            }
+            open.addLast(tagName to markdownStart)
+        } else {
+            var matchIndex = open.size - 1
+            while (matchIndex >= 0 && open[matchIndex].first != tagName) matchIndex -= 1
+            if (matchIndex >= 0) {
+                for (index in open.size - 1 downTo matchIndex) {
+                    val (_, markdownStart) = open.removeLast()
+                    if (markdownStart >= 0) ranges += markdownStart..match.range.last
+                }
+            }
         }
     }
-    return openContainers.any { it.second }
+    for ((_, markdownStart) in open) {
+        if (markdownStart >= 0) ranges += markdownStart..html.lastIndex
+    }
+    return ranges
 }
 
 private fun extractHighlightLabel(content: String): String? {

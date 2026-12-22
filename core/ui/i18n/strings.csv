@@ -271,11 +271,13 @@ profileTabStarred,,Starred,スター済み,已星标,已星標
 profileTabActivity,,Activity,アクティビティ,动态,動態
 profileTabFollowers,,Followers,フォロワー,关注者,關注者
 profileTabFollowing,,Following,フォロー中,关注中,關注中
-profileFollowersCount,Int,{0} followers,フォロワー {0},{0} 关注者,{0} 關注者
+profileFollowersCountOne,Int,{0} follower,フォロワー {0},{0} 关注者,{0} 關注者
+profileFollowersCountOther,Int,{0} followers,フォロワー {0},{0} 关注者,{0} 關注者
 profileFollowingCount,Int,{0} following,フォロー中 {0},{0} 关注中,{0} 關注中
 profileWebsiteLabel,,Website,ウェブサイト,网站,網站
 profileEmailLabel,,Email,メール,邮箱,電子郵件
 profileSendEmail,,Send email,メールを送信,发送邮件,傳送郵件
+profileEmailOpenFailed,,Couldn't open email app,メールアプリを開けませんでした,无法打开邮件应用,無法開啟郵件應用程式
 profileHighlightDeveloperProgram,,Developer Program Member,Developer Program メンバー,Developer Program 成员,Developer Program 成員
 profileHighlightCampusExpert,,Campus Expert,キャンパスエキスパート,校园专家,校園專家
 profileHighlightGitHubStar,,GitHub Star,GitHub スター,GitHub 之星,GitHub 之星

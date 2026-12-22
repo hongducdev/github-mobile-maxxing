@@ -125,6 +125,54 @@ class ProfileDetailsHelpersTest {
     }
 
     @Test
+    fun socialLinksRenderOnlyHttpUrlsAndRejectNonHttpSchemes() {
+        val profile = baseProfile.copy(
+            socialAccounts = listOf(
+                SocialAccount("TWITTER", "javascript:alert(1)", "Script"),
+                SocialAccount("FACEBOOK", "mailto:octo@example.com", "Mail"),
+                SocialAccount("LINKEDIN", "//evil.example/in", "Protocol Relative"),
+                SocialAccount("BLUESKY", "data:text/html,<script>", "Data"),
+                SocialAccount("MASTODON", "https://mastodon.social/@octo", "Mastodon"),
+                SocialAccount("THREADS", "http://threads.net/@octo", "Threads")
+            )
+        )
+
+        val links = profileSocialLinks(profile)
+
+        assertEquals(listOf("https://mastodon.social/@octo", "http://threads.net/@octo"), links.map { it.url })
+        assertEquals(listOf("Mastodon", "Threads"), links.map { it.label })
+    }
+
+    @Test
+    fun twitterFallbackValidatesHandleCharactersAndLength() {
+        val invalidHandles = listOf(
+            "bad handle",
+            "evil/../x",
+            "javascript:alert(1)",
+            "octo?tab=x",
+            "toolonghandle1234567"
+        )
+        for (handle in invalidHandles) {
+            assertTrue(
+                profileSocialLinks(baseProfile.copy(twitterUsername = handle)).isEmpty(),
+                "expected invalid handle to be skipped: $handle"
+            )
+        }
+        val valid = profileSocialLinks(baseProfile.copy(twitterUsername = " @octo_cat "))
+        assertEquals("https://x.com/octo_cat", valid.single().url)
+        assertEquals("@octo_cat", valid.single().label)
+    }
+
+    @Test
+    fun twitterFallbackIsNotUsedWhenAValidTwitterAccountExists() {
+        val profile = baseProfile.copy(
+            twitterUsername = "legacy",
+            socialAccounts = listOf(SocialAccount("TWITTER", "javascript:alert(1)", "Bad"))
+        )
+        assertEquals("https://x.com/legacy", profileSocialLinks(profile).single().url)
+    }
+
+    @Test
     fun highlightsReflectOnlyTrueApiFlags() {
         assertEquals(emptyList(), profileHighlights(baseProfile, EnglishStrings))
 
@@ -246,6 +294,20 @@ class ProfileDetailsHelpersTest {
     }
 
     @Test
+    fun englishFollowerCountUsesSingularOnlyForOne() {
+        assertEquals("0 followers", EnglishStrings.profileFollowersCount(0))
+        assertEquals("1 follower", EnglishStrings.profileFollowersCount(1))
+        assertEquals("2 followers", EnglishStrings.profileFollowersCount(2))
+        assertEquals(
+            "1 follower" to "7 following",
+            profileFollowerSummaryParts(baseProfile.copy(followersCount = 1, followingCount = 7), EnglishStrings)
+        )
+        assertEquals("フォロワー 1", JapaneseStrings.profileFollowersCount(1))
+        assertEquals("1 关注者", SimplifiedChineseStrings.profileFollowersCount(1))
+        assertEquals("1 關注者", TraditionalChineseStrings.profileFollowersCount(1))
+    }
+
+    @Test
     fun newProfileStringsArePresentInAllFourLocales() {
         val locales = listOf(
             EnglishStrings,
@@ -266,6 +328,7 @@ class ProfileDetailsHelpersTest {
         assertEquals("Website", EnglishStrings.profileWebsiteLabel)
         assertEquals("Email", EnglishStrings.profileEmailLabel)
         assertEquals("Send email", EnglishStrings.profileSendEmail)
+        assertEquals("Couldn't open email app", EnglishStrings.profileEmailOpenFailed)
         assertEquals("Developer Program Member", EnglishStrings.profileHighlightDeveloperProgram)
         assertEquals("Campus Expert", EnglishStrings.profileHighlightCampusExpert)
         assertEquals("GitHub Star", EnglishStrings.profileHighlightGitHubStar)
@@ -275,6 +338,7 @@ class ProfileDetailsHelpersTest {
             assertTrue(strings.profileWebsiteLabel != EnglishStrings.profileWebsiteLabel)
             assertTrue(strings.profileEmailLabel != EnglishStrings.profileEmailLabel)
             assertTrue(strings.profileSendEmail != EnglishStrings.profileSendEmail)
+            assertTrue(strings.profileEmailOpenFailed != EnglishStrings.profileEmailOpenFailed)
             assertTrue(strings.profileHighlightDeveloperProgram != EnglishStrings.profileHighlightDeveloperProgram)
             assertTrue(strings.profileHighlightCampusExpert != EnglishStrings.profileHighlightCampusExpert)
             assertTrue(strings.profileHighlightGitHubStar != EnglishStrings.profileHighlightGitHubStar)
@@ -326,7 +390,7 @@ class ProfileDetailsHelpersTest {
     }
 
     @Test
-    fun websiteUrlAddsHttpsOnlyWhenSchemeMissing() {
+    fun websiteUrlAcceptsOnlyHttpHttpsAndAddsHttpsToHosts() {
         assertEquals("https://kernel.org", profileWebsiteUrl("kernel.org"))
         assertEquals("https://kernel.org", profileWebsiteUrl("  https://kernel.org "))
         assertEquals("http://kernel.org", profileWebsiteUrl("http://kernel.org"))
@@ -336,6 +400,32 @@ class ProfileDetailsHelpersTest {
         assertEquals("http://example.com", profileWebsiteUrl("HtTp://example.com"))
         assertEquals("https://httpbin.org", profileWebsiteUrl("httpbin.org"))
         assertEquals("https://httpd.example", profileWebsiteUrl("httpd.example"))
+        assertEquals("https://example.com:8443/path", profileWebsiteUrl("https://example.com:8443/path"))
+
+        assertNull(profileWebsiteUrl(""))
+        assertNull(profileWebsiteUrl("   "))
+        assertNull(profileWebsiteUrl("javascript:alert(1)"))
+        assertNull(profileWebsiteUrl("javascript://alert(1)"))
+        assertNull(profileWebsiteUrl("mailto:octo@example.com"))
+        assertNull(profileWebsiteUrl("data:text/html,<script>alert(1)</script>"))
+        assertNull(profileWebsiteUrl("ftp://example.com/file"))
+        assertNull(profileWebsiteUrl("//example.com"))
+        assertNull(profileWebsiteUrl("https://"))
+        assertNull(profileWebsiteUrl("https://user@example.com"))
+        assertNull(profileWebsiteUrl("https://exa mple.com"))
+        assertNull(profileWebsiteUrl("https://example.com\\@evil.com"))
+        assertNull(profileWebsiteUrl("https://example.com:99999"))
+        assertNull(profileWebsiteUrl("example.com:8080"))
+        assertNull(profileWebsiteUrl("https://-bad.example"))
+        assertNull(profileWebsiteUrl("https://example..com"))
+    }
+
+    @Test
+    fun profileTabsItemIndexAccountsForOptionalLeadingItems() {
+        assertEquals(1, profileTabsItemIndex(hasOrganizations = false, hasCalendar = false))
+        assertEquals(2, profileTabsItemIndex(hasOrganizations = true, hasCalendar = false))
+        assertEquals(2, profileTabsItemIndex(hasOrganizations = false, hasCalendar = true))
+        assertEquals(3, profileTabsItemIndex(hasOrganizations = true, hasCalendar = true))
     }
 
     @Test

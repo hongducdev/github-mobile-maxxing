@@ -47,6 +47,9 @@ abstract class AppStrings internal constructor(val language: AppLanguage) : Gene
     val gistFileCount: (Int) -> String
         get() = { count -> if (count == 1) gistFileCountOne(count) else gistFileCountOther(count) }
 
+    val profileFollowersCount: (Int) -> String
+        get() = { count -> if (count == 1) profileFollowersCountOne(count) else profileFollowersCountOther(count) }
+
     val fileCommittedMessage: (String, String) -> String
         get() = { path, shortSha ->
             if (shortSha.isNotBlank()) fileCommittedMessageWithSha(path, shortSha) else fileCommittedMessageNoSha(path)

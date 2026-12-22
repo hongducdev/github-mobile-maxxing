@@ -767,7 +767,10 @@ primaryFontLabel	主字型
 privateBadge	私有
 privateRepo	私有倉庫
 profileEmailLabel	電子郵件
+profileEmailOpenFailed	無法開啟郵件應用程式
 profileFollowersCount	7301 關注者
+profileFollowersCountOne	7301 關注者
+profileFollowersCountOther	7301 關注者
 profileFollowingCount	7301 關注中
 profileHighlightCampusExpert	校園專家
 profileHighlightDeveloperProgram	Developer Program 成員

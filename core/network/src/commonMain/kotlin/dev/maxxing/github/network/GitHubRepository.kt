@@ -644,6 +644,7 @@ class GitHubRepository(
     private val receivedEventsCache = LruMemoryCache<String, List<ActivityEvent>>(ttl = 60.seconds, maxEntries = 8)
     private val userEventsCache = LruMemoryCache<String, List<ActivityEvent>>(ttl = 60.seconds, maxEntries = 12)
     private val userProfileCache = LruMemoryCache<String, UserProfile>(ttl = 300.seconds, maxEntries = 24)
+    private val profileAchievementsCache = LruMemoryCache<String, ParsedProfileHtml>(ttl = 300.seconds, maxEntries = 24)
 
     private fun normalizeUserLogin(login: String): String =
         login.trim().removePrefix("@").lowercase()
@@ -706,6 +707,7 @@ class GitHubRepository(
         receivedEventsCache.clear()
         userEventsCache.clear()
         userProfileCache.clear()
+        profileAchievementsCache.clear()
         userReposCache.clear()
         userStarredCache.clear()
         userOrgsCache.clear()
@@ -795,8 +797,17 @@ class GitHubRepository(
     fun peekUserEvents(login: String): List<ActivityEvent>? =
         userEventsCache.peek(login)
 
-    fun peekUserProfile(login: String): UserProfile? =
-        userProfileCache.peek(normalizeUserLogin(login))
+    fun peekUserProfile(login: String): UserProfile? {
+        val cacheKey = normalizeUserLogin(login)
+        val profile = userProfileCache.peek(cacheKey) ?: return null
+        return mergeProfileAchievements(profile, cacheKey)
+    }
+
+    private fun mergeProfileAchievements(profile: UserProfile, cacheKey: String): UserProfile {
+        if (profile.isOrganization) return profile
+        val extras = profileAchievementsCache.peekIfFresh(cacheKey) ?: return profile
+        return profile.copy(achievements = extras.achievements, highlightBadges = extras.highlights)
+    }
 
     fun peekUserRepositories(login: String): List<RepoSummary>? =
         userReposCache.peek(login)
@@ -1794,63 +1805,91 @@ class GitHubRepository(
         }
     }
 
+    /**
+     * Loads the API profile only. Public profile HTML (achievements and Highlights badges) is loaded
+     * separately by [loadUserProfileAchievements] so rendering, repo loading and warm-up never wait on
+     * github.com HTML when it is slow or unreachable.
+     */
     suspend fun getUserProfile(
         login: String,
         forceRefresh: Boolean = false
     ): Result<UserProfile> {
         val cleanLogin = login.trim().removePrefix("@")
         val cacheKey = normalizeUserLogin(login)
-        return cachedFetch(
+        val result = cachedFetch(
             cache = userProfileCache,
             cacheKey = cacheKey,
             flightNamespace = "userProfile",
             forceRefresh = forceRefresh
         ) {
             when (activeProviderType()) {
-                ProviderType.GITHUB -> coroutineScope {
-                    // Public profile HTML is fetched in parallel with the API profile. The HTML fetch is
-                    // capped at 5s, so a slower HTML response can add at most the remaining timeout wait;
-                    // failures leave achievements/highlights empty. Organization profiles dispatch the
-                    // HTML request before GraphQL identifies them as orgs, then cancel/discard it.
-                    val achievementsHtmlJob = async {
-                        fetchProfileAchievementsHtml(httpClient, cleanLogin, profileAchievementsTimeoutMs)
-                    }
-                    val profile = try {
-                        try {
-                            graphQlService.fetchUserProfile(cleanLogin)
-                        } catch (e: CancellationException) {
-                            throw e
-                        } catch (_: Exception) {
-                            restService.fetchUserProfileRest(cleanLogin)
-                        }
-                    } catch (e: Throwable) {
-                        achievementsHtmlJob.cancel()
-                        throw e
-                    }
-                    if (profile.isOrganization) {
-                        achievementsHtmlJob.cancel()
-                        profile
-                    } else {
-                        val html = achievementsHtmlJob.await()
-                        if (html == null) {
-                            profile
-                        } else {
-                            val parsed = parseProfileHtmlOffMain(html)
-                            if (parsed.achievements.isEmpty() && parsed.highlights.isEmpty()) {
-                                profile
-                            } else {
-                                profile.copy(
-                                    achievements = parsed.achievements,
-                                    highlightBadges = parsed.highlights
-                                )
-                            }
-                        }
-                    }
-                }
+                ProviderType.GITHUB -> fetchGitHubProfile(cleanLogin)
                 ProviderType.FORGEJO_GITEA -> forgejoService.fetchUserProfile(activeForgejoApiBaseUrl(), cleanLogin)
                 ProviderType.LOCAL -> UserProfile(login = cleanLogin)
             }
         }
+        return result.map { mergeProfileAchievements(it, cacheKey) }
+    }
+
+    private suspend fun fetchGitHubProfile(cleanLogin: String): UserProfile = try {
+        graphQlService.fetchUserProfile(cleanLogin)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: GitHubApiException) {
+        // GraphQL already resolved the login as neither a user nor an organization; REST would 404 too.
+        if (e.isSyntheticStatus && e.statusCode == 404) throw e
+        restService.fetchUserProfileRest(cleanLogin)
+    } catch (_: Exception) {
+        restService.fetchUserProfileRest(cleanLogin)
+    }
+
+    /**
+     * Loads the public profile HTML extras (sidebar achievements and Highlights badges) for [login].
+     * Decoupled from [getUserProfile]: only a successful HTML response is cached (transient failures are
+     * retried on the next call), concurrent callers share one request, and organization profiles never
+     * trigger an HTML request.
+     */
+    suspend fun loadUserProfileAchievements(
+        login: String,
+        forceRefresh: Boolean = false
+    ): Result<UserProfile> {
+        val cleanLogin = login.trim().removePrefix("@")
+        val cacheKey = normalizeUserLogin(login)
+        return runCatchingCancellable {
+            when (activeProviderType()) {
+                ProviderType.GITHUB -> {
+                    val base = userProfileCache.peek(cacheKey)
+                        ?: getUserProfile(cleanLogin).getOrThrow()
+                    if (base.isOrganization) {
+                        base
+                    } else {
+                        val fresh = if (forceRefresh) null else profileAchievementsCache.peekIfFresh(cacheKey)
+                        val extras = fresh
+                            ?: fetchProfileAchievementsCached(cleanLogin, cacheKey)
+                            ?: profileAchievementsCache.peek(cacheKey)
+                            ?: throw IllegalStateException("Failed to load profile achievements for @$cleanLogin")
+                        base.copy(achievements = extras.achievements, highlightBadges = extras.highlights)
+                    }
+                }
+                else -> getUserProfile(cleanLogin, forceRefresh = forceRefresh).getOrThrow()
+            }
+        }
+    }
+
+    private suspend fun fetchProfileAchievementsCached(cleanLogin: String, cacheKey: String): ParsedProfileHtml? {
+        val generation = cacheGeneration
+        val result = singleFlight.run(FlightKey("profileAchievements", cacheKey)) {
+            runCatchingCancellable {
+                val html = fetchProfileAchievementsHtml(httpClient, cleanLogin, profileAchievementsTimeoutMs)
+                    ?: return@runCatchingCancellable null
+                parseProfileHtmlOffMain(html)
+            }
+        }
+        val parsed = result.getOrNull() ?: return null
+        if (generation == cacheGeneration) {
+            profileAchievementsCache.put(cacheKey, parsed)
+        }
+        return parsed
     }
 
     suspend fun setFollowingUser(login: String, follow: Boolean): Result<Unit> = runMutationCancellable {

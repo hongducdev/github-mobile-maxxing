@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -20,6 +21,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -173,6 +175,10 @@ internal fun socialProviderLabel(provider: String): String {
     }
 }
 
+private val HTTP_URL_SCHEME_REGEX = Regex("""^([A-Za-z][A-Za-z0-9+.-]*)://(.*)$""")
+private val HTTP_URL_AUTHORITY_REGEX = Regex("""^[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$""")
+private val TWITTER_HANDLE_REGEX = Regex("""^[A-Za-z0-9_]{1,15}$""")
+
 private fun normalizedSocialUrl(url: String): String = url.trim().trimEnd('/').lowercase()
 
 private fun socialAccessibilityLabel(providerLabel: String, label: String): String =
@@ -183,17 +189,53 @@ private fun socialAccessibilityLabel(providerLabel: String, label: String): Stri
     }
 
 /**
+ * Returns [raw] as an http/https URL, or null when it carries any other scheme, protocol-relative
+ * prefix or invalid authority. Scheme-less input gets an explicit `https://` only after the scheme
+ * check, so `javascript:`, `mailto:` or `//host` can never be turned into a clickable link.
+ */
+internal fun profileHttpUrl(raw: String): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.length > 2048) return null
+    if (trimmed.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f || it in "\\\"<>`" }) return null
+    if (trimmed.startsWith("//")) return null
+    val schemeMatch = HTTP_URL_SCHEME_REGEX.matchEntire(trimmed)
+    val normalized = if (schemeMatch != null) {
+        val scheme = schemeMatch.groupValues[1].lowercase()
+        if (scheme != "http" && scheme != "https") return null
+        val remainder = schemeMatch.groupValues[2]
+        if (remainder.isEmpty()) return null
+        "$scheme://$remainder"
+    } else {
+        val firstSegment = trimmed.substringBefore('/').substringBefore('?').substringBefore('#')
+        if (':' in firstSegment) return null
+        "https://$trimmed"
+    }
+    val authority = normalized.substringAfter("://")
+        .substringBefore('/')
+        .substringBefore('?')
+        .substringBefore('#')
+    if (authority.isEmpty() || '@' in authority || !HTTP_URL_AUTHORITY_REGEX.matches(authority)) return null
+    val host = authority.substringBefore(':')
+    if (host.isEmpty() || host.startsWith('.') || host.endsWith('.') || ".." in host) return null
+    if (':' in authority) {
+        val port = authority.substringAfter(':').toIntOrNull() ?: return null
+        if (port !in 1..65535) return null
+    }
+    return normalized
+}
+
+/**
  * Maps API-backed social accounts to display rows, deduplicating by URL and synthesizing an X row from
- * the legacy `twitterUsername` field when the account list has no TWITTER entry.
+ * the legacy `twitterUsername` field when the account list has no TWITTER entry. Only http/https URLs
+ * are rendered, and the legacy handle must match X's handle character set before a row is built.
  */
 internal fun profileSocialLinks(profile: UserProfile): List<ProfileSocialLink> {
     val links = mutableListOf<ProfileSocialLink>()
     val seenUrls = mutableSetOf<String>()
     var hasTwitterAccount = false
     for (account in profile.socialAccounts) {
-        val url = account.url.trim()
-        if (url.isEmpty()) continue
         val provider = account.provider.trim().uppercase()
+        val url = profileHttpUrl(account.url) ?: continue
         if (provider == "TWITTER") hasTwitterAccount = true
         if (!seenUrls.add(normalizedSocialUrl(url))) continue
         val providerLabel = socialProviderLabel(account.provider).ifBlank { account.provider.trim() }
@@ -208,7 +250,8 @@ internal fun profileSocialLinks(profile: UserProfile): List<ProfileSocialLink> {
             accessibilityLabel = socialAccessibilityLabel(providerLabel, label)
         )
     }
-    val twitterHandle = profile.twitterUsername?.trim()?.removePrefix("@")?.takeIf { it.isNotBlank() }
+    val twitterHandle = profile.twitterUsername?.trim()?.removePrefix("@")
+        ?.takeIf { TWITTER_HANDLE_REGEX.matches(it) }
     if (!hasTwitterAccount && twitterHandle != null) {
         val url = "https://x.com/$twitterHandle"
         if (seenUrls.add(normalizedSocialUrl(url))) {
@@ -280,6 +323,10 @@ internal fun profileHighlights(profile: UserProfile, strings: AppStrings): List<
 internal fun profileFollowerSummaryParts(profile: UserProfile, strings: AppStrings): Pair<String, String> =
     strings.profileFollowersCount(profile.followersCount) to strings.profileFollowingCount(profile.followingCount)
 
+/** Item index of the profile tab row in the LazyColumn: header, optional orgs, optional calendar, tabs. */
+internal fun profileTabsItemIndex(hasOrganizations: Boolean, hasCalendar: Boolean): Int =
+    1 + (if (hasOrganizations) 1 else 0) + (if (hasCalendar) 1 else 0)
+
 internal fun profileMailtoUri(email: String?): String? {
     val trimmed = email?.trim().orEmpty()
     if (trimmed.isEmpty() || trimmed.length > 320) return null
@@ -292,17 +339,7 @@ internal fun profileMailtoUri(email: String?): String? {
 internal fun openEmailUri(uriHandler: UriHandler, mailto: String): Boolean =
     runCatching { uriHandler.openUri(mailto) }.isSuccess
 
-internal fun profileWebsiteUrl(blogUrl: String): String {
-    val trimmed = blogUrl.trim()
-    val schemeEnd = trimmed.indexOf("://")
-    if (schemeEnd > 0) {
-        val scheme = trimmed.substring(0, schemeEnd).lowercase()
-        if (scheme == "http" || scheme == "https") {
-            return "$scheme://${trimmed.substring(schemeEnd + 3)}"
-        }
-    }
-    return "https://$trimmed"
-}
+internal fun profileWebsiteUrl(blogUrl: String): String? = profileHttpUrl(blogUrl)
 
 internal fun achievementAccessibilityLabel(achievement: Achievement): String {
     val title = achievement.title.trim()
@@ -383,6 +420,7 @@ fun UserProfileScreen(
     var isRefreshing by remember(login) { mutableStateOf(false) }
     var errorMsg by remember(login) { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
     val strings = appStrings()
     val uriHandler = LocalUriHandler.current
 
@@ -405,6 +443,21 @@ fun UserProfileScreen(
                             isFollowing = p.viewerIsFollowing
                             container.repository.getUserRepositories(login, isOrganization = p.isOrganization, forceRefresh = forceRefresh)
                                 .onSuccess { if (profileRequestGuard.isLatest(reqSeq)) repos = it }
+                            if (!p.isOrganization) {
+                                // Achievements/highlights come from public HTML; never block the profile
+                                // render or repo load on github.com HTML being slow or unavailable.
+                                scope.launch {
+                                    container.repository.loadUserProfileAchievements(p.login, forceRefresh = forceRefresh)
+                                        .onSuccess { updated ->
+                                            if (profileRequestGuard.isLatest(reqSeq)) {
+                                                profile = profile?.copy(
+                                                    achievements = updated.achievements,
+                                                    highlightBadges = updated.highlightBadges
+                                                ) ?: updated
+                                            }
+                                        }
+                                }
+                            }
                         }
                     }
                     .onFailure {
@@ -539,6 +592,7 @@ fun UserProfileScreen(
                     val p = profile!!
                     val isSelf = selfLogin.equals(p.login, ignoreCase = true)
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(12.dp)
@@ -584,35 +638,31 @@ fun UserProfileScreen(
 
                                     if (!p.isOrganization) {
                                         val followerParts = profileFollowerSummaryParts(p, strings)
+                                        val tabsIndex = profileTabsItemIndex(
+                                            hasOrganizations = orgs.isNotEmpty(),
+                                            hasCalendar = calendar != null
+                                        )
+                                        fun openCountTab(tab: ProfileTab) {
+                                            activeTab = tab
+                                            scope.launch { listState.animateScrollToItem(tabsIndex) }
+                                        }
                                         Row(
                                             verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
                                         ) {
-                                            Text(
-                                                text = followerParts.first,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier
-                                                    .clickable(onClickLabel = strings.profileTabFollowers) {
-                                                        activeTab = ProfileTab.FOLLOWERS
-                                                    }
-                                                    .padding(vertical = 2.dp)
-                                            )
+                                            ProfileCountLink(
+                                                label = followerParts.first,
+                                                onClickLabel = strings.profileTabFollowers
+                                            ) { openCountTab(ProfileTab.FOLLOWERS) }
                                             Text(
                                                 text = "·",
                                                 style = MaterialTheme.typography.labelLarge,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                                             )
-                                            Text(
-                                                text = followerParts.second,
-                                                style = MaterialTheme.typography.labelLarge,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier
-                                                    .clickable(onClickLabel = strings.profileTabFollowing) {
-                                                        activeTab = ProfileTab.FOLLOWING
-                                                    }
-                                                    .padding(vertical = 2.dp)
-                                            )
+                                            ProfileCountLink(
+                                                label = followerParts.second,
+                                                onClickLabel = strings.profileTabFollowing
+                                            ) { openCountTab(ProfileTab.FOLLOWING) }
                                         }
                                     }
 
@@ -632,30 +682,33 @@ fun UserProfileScreen(
                                                 MetaRow(Lucide.MapPin, loc)
                                             }
                                             p.blogUrl?.takeIf { it.isNotBlank() }?.let { blog ->
-                                                val url = profileWebsiteUrl(blog)
-                                                Row(
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                                    modifier = Modifier
-                                                        .clickable(onClickLabel = strings.openInBrowser) {
-                                                            openUrlInBrowser(url)
-                                                        }
-                                                        .clearAndSetSemantics {
-                                                            contentDescription = "${strings.profileWebsiteLabel}: $blog"
-                                                            onClick(label = strings.openInBrowser) {
+                                                profileWebsiteUrl(blog)?.let { url ->
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                        modifier = Modifier
+                                                            .heightIn(min = 48.dp)
+                                                            .clickable(onClickLabel = strings.openInBrowser) {
                                                                 openUrlInBrowser(url)
-                                                                true
                                                             }
-                                                        }
-                                                ) {
-                                                    Icon(Lucide.Link2, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
-                                                    Text(
-                                                        blog,
-                                                        style = MaterialTheme.typography.labelMedium,
-                                                        color = MaterialTheme.colorScheme.primary,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Ellipsis
-                                                    )
+                                                            .clearAndSetSemantics {
+                                                                contentDescription = "${strings.profileWebsiteLabel}: $blog"
+                                                                onClick(label = strings.openInBrowser) {
+                                                                    openUrlInBrowser(url)
+                                                                    true
+                                                                }
+                                                            }
+                                                            .padding(horizontal = 4.dp)
+                                                    ) {
+                                                        Icon(Lucide.Link2, contentDescription = null, modifier = Modifier.size(14.dp), tint = MaterialTheme.colorScheme.primary)
+                                                        Text(
+                                                            blog,
+                                                            style = MaterialTheme.typography.labelMedium,
+                                                            color = MaterialTheme.colorScheme.primary,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis
+                                                        )
+                                                    }
                                                 }
                                             }
                                             p.email?.takeIf { it.isNotBlank() }?.let { email ->
@@ -667,16 +720,22 @@ fun UserProfileScreen(
                                                 }
                                                 val rowModifier = if (mailto != null) {
                                                     Modifier
+                                                        .heightIn(min = 48.dp)
                                                         .clickable(onClickLabel = strings.profileSendEmail) {
-                                                            openEmailUri(uriHandler, mailto)
+                                                            if (!openEmailUri(uriHandler, mailto)) {
+                                                                onMessage(strings.profileEmailOpenFailed)
+                                                            }
                                                         }
                                                         .clearAndSetSemantics {
                                                             contentDescription = "${strings.profileEmailLabel}: $email"
                                                             onClick(label = strings.profileSendEmail) {
-                                                                openEmailUri(uriHandler, mailto)
+                                                                if (!openEmailUri(uriHandler, mailto)) {
+                                                                    onMessage(strings.profileEmailOpenFailed)
+                                                                }
                                                                 true
                                                             }
                                                         }
+                                                        .padding(horizontal = 4.dp)
                                                 } else {
                                                     Modifier
                                                 }
@@ -708,6 +767,7 @@ fun UserProfileScreen(
                                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                                         modifier = Modifier
                                                             .fillMaxWidth()
+                                                            .heightIn(min = 48.dp)
                                                             .clickable(onClickLabel = strings.openInBrowser) {
                                                                 openUrlInBrowser(link.url)
                                                             }
@@ -718,7 +778,7 @@ fun UserProfileScreen(
                                                                     true
                                                                 }
                                                             }
-                                                            .padding(vertical = 2.dp)
+                                                            .padding(horizontal = 4.dp)
                                                     ) {
                                                         Icon(
                                                             socialProviderIcon(link.provider),
@@ -1078,6 +1138,27 @@ private fun AchievementBadge(
                     .clearAndSetSemantics {}
             )
         }
+    }
+}
+
+@Composable
+private fun ProfileCountLink(
+    label: String,
+    onClickLabel: String,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = Modifier
+            .heightIn(min = 48.dp)
+            .clickable(onClickLabel = onClickLabel, onClick = onClick)
+            .padding(horizontal = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelLarge,
+            color = MaterialTheme.colorScheme.primary
+        )
     }
 }
 

@@ -767,7 +767,10 @@ primaryFontLabel	主字体
 privateBadge	私有
 privateRepo	私有仓库
 profileEmailLabel	邮箱
+profileEmailOpenFailed	无法打开邮件应用
 profileFollowersCount	7301 关注者
+profileFollowersCountOne	7301 关注者
+profileFollowersCountOther	7301 关注者
 profileFollowingCount	7301 关注中
 profileHighlightCampusExpert	校园专家
 profileHighlightDeveloperProgram	Developer Program 成员
