@@ -44,6 +44,16 @@ data class RepoPage(
     val hasNextPage: Boolean = false
 )
 
+@Serializable
+data class StarListSummary(
+    val id: String,
+    val name: String,
+    val slug: String = "",
+    val description: String? = null,
+    val isPrivate: Boolean = false,
+    val itemCount: Int = 0
+)
+
 data class RepoCapabilities(
     val viewerPermission: String?,
     val permissionResolved: Boolean,

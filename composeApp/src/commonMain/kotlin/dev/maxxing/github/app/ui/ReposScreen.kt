@@ -182,6 +182,7 @@ import dev.maxxing.github.model.RepoInsightsData
 import dev.maxxing.github.model.RepoParentSummary
 import dev.maxxing.github.model.RepoSecurityOverview
 import dev.maxxing.github.model.RepoSummary
+import dev.maxxing.github.model.StarListSummary
 import dev.maxxing.github.model.resolveRepoCapabilities
 import dev.maxxing.github.model.resolveRepoWebUrl
 import dev.maxxing.github.model.TagRef
@@ -511,6 +512,26 @@ internal suspend fun executeStarredPageLoad(
     }
 }
 
+internal fun starListChipLabel(list: StarListSummary): String = "${list.name} (${list.itemCount})"
+
+internal fun shouldShowStarListFilters(
+    providerType: ProviderType,
+    starLists: List<StarListSummary>
+): Boolean = providerType == ProviderType.GITHUB && starLists.isNotEmpty()
+
+internal fun selectedStarList(
+    starLists: List<StarListSummary>,
+    selectedListId: String?
+): StarListSummary? = selectedListId?.let { id -> starLists.firstOrNull { it.id == id } }
+
+internal fun starListDescription(list: StarListSummary?): String? =
+    list?.description?.takeIf { it.isNotBlank() }
+
+internal fun starredEmptyMessage(
+    selectedStarListId: String?,
+    strings: AppStrings
+): String = if (selectedStarListId != null) strings.emptyStarList else strings.noStarredRepos
+
 internal data class RepoListSearchAffordanceResult(
     val activeTab: RepoListTab,
     val isLocalFilterActive: Boolean,
@@ -586,6 +607,51 @@ internal fun RepoLocalFilterField(
         keyboardActions = KeyboardActions(onSearch = { onSearch() }),
         modifier = modifier.fillMaxWidth().focusRequester(focusRequester)
     )
+}
+
+@Composable
+internal fun StarListFilterRow(
+    starLists: List<StarListSummary>,
+    selectedListId: String?,
+    onSelectList: (String?) -> Unit
+) {
+    val strings = appStrings()
+    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        item(key = "star_list_all") {
+            FilterChip(
+                selected = selectedListId == null,
+                onClick = { onSelectList(null) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = MaxxingFilledIcons.Star,
+                        contentDescription = null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                },
+                label = { Text(strings.starListsAll, maxLines = 1, softWrap = false) }
+            )
+        }
+        items(items = starLists, key = { it.id }) { list ->
+            FilterChip(
+                selected = selectedListId == list.id,
+                onClick = { onSelectList(list.id) },
+                leadingIcon = {
+                    Icon(
+                        imageVector = if (list.isPrivate) Lucide.Lock else Lucide.Folder,
+                        contentDescription = if (list.isPrivate) strings.privateBadge else null,
+                        modifier = Modifier.size(14.dp)
+                    )
+                },
+                label = {
+                    Text(
+                        text = starListChipLabel(list),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            )
+        }
+    }
 }
 
 @Composable
@@ -791,6 +857,8 @@ private fun RepoListPane(
     onMessage: (String) -> Unit
 ) {
     val providerCapabilities = container.repository.activeCapabilities()
+    val providerType = container.repository.activeProviderType()
+    val isGitHubProvider = providerType == ProviderType.GITHUB
     var activeTab by remember { mutableStateOf(RepoListTab.MINE) }
     var searchKind by remember { mutableStateOf(GlobalSearchKind.REPOSITORIES) }
     var searchQuery by remember { mutableStateOf("") }
@@ -812,6 +880,18 @@ private fun RepoListPane(
     var trendingRepos by remember {
         mutableStateOf(container.repository.peekTrendingRepositories(null).orEmpty())
     }
+    var starLists by remember {
+        mutableStateOf(
+            if (providerType == ProviderType.GITHUB) {
+                container.repository.peekViewerStarLists().orEmpty()
+            } else {
+                emptyList()
+            }
+        )
+    }
+    var selectedStarListId by remember { mutableStateOf<String?>(null) }
+    var starListsRequestSeq by remember { mutableStateOf(0) }
+    val showStarListFilters = shouldShowStarListFilters(providerType, starLists)
 
     var isLoading by remember { mutableStateOf(repos.isEmpty()) }
     var isRefreshing by remember { mutableStateOf(false) }
@@ -862,7 +942,9 @@ private fun RepoListPane(
         RepoListTab.SEARCH -> ""
     }
     val localFilterVisible = isRepoLocalFilterOpenForTab(activeTab, isLocalFilterActive, localFilterQuery)
-    val hasUnloadedStarredPages = activeTab == RepoListTab.STARRED && starredPagination.hasMore
+    val hasUnloadedStarredPages = activeTab == RepoListTab.STARRED &&
+        selectedStarListId == null &&
+        starredPagination.hasMore
     val localFilteredActiveRepos = remember(repos, activeTab, localFilterQuery) {
         if (activeTab == RepoListTab.SEARCH) repos else filterRepoSummaries(repos, localFilterQuery)
     }
@@ -972,8 +1054,9 @@ private fun RepoListPane(
         }
 
         val currentSeq = ++requestSeq
+        val selectedListId = selectedStarListId
         var starredReloadGeneration = -1
-        if (targetTab == RepoListTab.STARRED) {
+        if (targetTab == RepoListTab.STARRED && selectedListId == null) {
             val next = starredPagination.startReload()
             starredPagination = next
             starredReloadGeneration = next.dataGeneration
@@ -985,7 +1068,11 @@ private fun RepoListPane(
                     if (cached != null) { repos = cached; isLoading = false } else { repos = emptyList(); isLoading = true }
                 }
                 RepoListTab.STARRED -> {
-                    val cached = container.repository.peekStarredRepositories()
+                    val cached = if (selectedListId != null) {
+                        container.repository.peekStarListRepositories(selectedListId)
+                    } else {
+                        container.repository.peekStarredRepositories()
+                    }
                     if (cached != null) { repos = cached; isLoading = false } else { repos = emptyList(); isLoading = true }
                 }
                 RepoListTab.SEARCH -> when (targetSearchKind) {
@@ -1022,36 +1109,58 @@ private fun RepoListPane(
                         }
                     }
                     .onFailure { errorMsg = strings.errorMessage(it, strings.failedLoadRepos); isLoading = false; isRefreshing = false }
-                RepoListTab.STARRED -> container.repository.getStarredRepositories(forceRefresh = forceRefresh)
-                    .also {
-                        if (requestSeq != currentSeq || activeTab != targetTab) {
-                            if (starredReloadGeneration == starredPagination.dataGeneration) {
-                                starredPagination = starredPagination.finishReload(starredReloadGeneration)
+                RepoListTab.STARRED -> if (selectedListId != null) {
+                    container.repository.getStarListRepositories(selectedListId, forceRefresh = forceRefresh)
+                        .also {
+                            if (requestSeq != currentSeq || activeTab != targetTab || selectedStarListId != selectedListId) {
+                                return@launch
                             }
-                            return@launch
                         }
-                    }
-                    .onSuccess {
-                        repos = it
-                        starredPagination = starredPagination.finishReload(
-                            generation = starredReloadGeneration,
-                            hasMore = container.repository.hasMoreStarredRepositories()
-                        )
-                        isLoading = false
-                        isRefreshing = false
-                        if (container.repository.peekViewerRepositories() == null) {
-                            scope.launch { container.repository.getViewerRepositories(forceRefresh = false) }
+                        .onSuccess {
+                            repos = it
+                            isLoading = false
+                            isRefreshing = false
+                            if (container.repository.peekViewerRepositories() == null) {
+                                scope.launch { container.repository.getViewerRepositories(forceRefresh = false) }
+                            }
                         }
-                    }
-                    .onFailure {
-                        errorMsg = strings.errorMessage(it, strings.failedLoadStarredRepos)
-                        starredPagination = starredPagination.finishReload(
-                            generation = starredReloadGeneration,
-                            refreshFailed = true
-                        )
-                        isLoading = false
-                        isRefreshing = false
-                    }
+                        .onFailure {
+                            errorMsg = strings.errorMessage(it, strings.failedLoadStarredRepos)
+                            isLoading = false
+                            isRefreshing = false
+                        }
+                } else {
+                    container.repository.getStarredRepositories(forceRefresh = forceRefresh)
+                        .also {
+                            if (requestSeq != currentSeq || activeTab != targetTab || selectedStarListId != null) {
+                                if (starredReloadGeneration == starredPagination.dataGeneration) {
+                                    starredPagination = starredPagination.finishReload(starredReloadGeneration)
+                                }
+                                return@launch
+                            }
+                        }
+                        .onSuccess {
+                            repos = it
+                            starredPagination = starredPagination.finishReload(
+                                generation = starredReloadGeneration,
+                                hasMore = container.repository.hasMoreStarredRepositories()
+                            )
+                            isLoading = false
+                            isRefreshing = false
+                            if (container.repository.peekViewerRepositories() == null) {
+                                scope.launch { container.repository.getViewerRepositories(forceRefresh = false) }
+                            }
+                        }
+                        .onFailure {
+                            errorMsg = strings.errorMessage(it, strings.failedLoadStarredRepos)
+                            starredPagination = starredPagination.finishReload(
+                                generation = starredReloadGeneration,
+                                refreshFailed = true
+                            )
+                            isLoading = false
+                            isRefreshing = false
+                        }
+                }
                 RepoListTab.SEARCH -> when (targetSearchKind) {
                     GlobalSearchKind.REPOSITORIES -> container.repository.searchRepositories(trimmedQuery, forceRefresh = forceRefresh)
                         .also { if (requestSeq != currentSeq || activeTab != targetTab || searchKind != targetSearchKind) return@launch }
@@ -1074,6 +1183,39 @@ private fun RepoListPane(
         }
     }
 
+    fun loadStarLists(forceRefresh: Boolean = false) {
+        if (!isGitHubProvider) return
+        val currentSeq = ++starListsRequestSeq
+        scope.launch {
+            val cached = container.repository.peekViewerStarLists()
+            if (cached != null) starLists = cached
+            val result = container.repository.getViewerStarLists(forceRefresh = forceRefresh)
+            if (starListsRequestSeq != currentSeq) return@launch
+            result.onSuccess { updated ->
+                starLists = updated
+                val selected = selectedStarListId
+                if (selected != null && updated.none { it.id == selected }) {
+                    selectedStarListId = null
+                    if (activeTab == RepoListTab.STARRED) {
+                        loadRepos(forceRefresh = forceRefresh, targetTab = RepoListTab.STARRED)
+                    }
+                }
+            }
+        }
+    }
+
+    fun refreshCurrentRepos() {
+        if (activeTab == RepoListTab.STARRED) loadStarLists(forceRefresh = true)
+        loadRepos(forceRefresh = true)
+    }
+
+    fun selectStarList(listId: String?) {
+        val normalized = listId?.trim()?.takeIf { it.isNotEmpty() }
+        if (normalized == selectedStarListId) return
+        selectedStarListId = normalized
+        loadRepos(forceRefresh = false, targetTab = RepoListTab.STARRED)
+    }
+
     fun loadNextStarredPage(enforceScanCap: Boolean) {
         val state = starredPagination
         if (
@@ -1091,7 +1233,10 @@ private fun RepoListPane(
                 currentState = { starredPagination },
                 applyState = { starredPagination = it },
                 isActive = {
-                    activeTab == RepoListTab.STARRED && isListPaneVisible && isLifecycleResumed
+                    activeTab == RepoListTab.STARRED &&
+                        selectedStarListId == null &&
+                        isListPaneVisible &&
+                        isLifecycleResumed
                 },
                 enforceScanCap = enforceScanCap,
                 loadPage = { container.repository.loadMoreStarredRepositories() },
@@ -1104,6 +1249,9 @@ private fun RepoListPane(
 
     LaunchedEffect(activeTab, searchKind, trendingLang) {
         if (activeTab != RepoListTab.SEARCH) {
+            if (activeTab == RepoListTab.STARRED) {
+                loadStarLists(forceRefresh = false)
+            }
             loadRepos(forceRefresh = false, targetTab = activeTab)
         } else if (searchQuery.isNotBlank()) {
             loadRepos(forceRefresh = false, targetTab = RepoListTab.SEARCH, targetSearchKind = searchKind)
@@ -1175,13 +1323,18 @@ private fun RepoListPane(
                         Spacer(Modifier.width(4.dp))
                         Text(strings.newAction)
                     }
-                    IconButton(onClick = { loadRepos(forceRefresh = true) }) {
+                    IconButton(onClick = { refreshCurrentRepos() }) {
                         Icon(Lucide.RefreshCw, contentDescription = strings.refresh, modifier = Modifier.size(18.dp))
                     }
                 }
             }
             MaxxingCollapsibleSection(
-                visible = showExpandedHeader && (!expressiveUiEnabled || activeTab == RepoListTab.SEARCH || localFilterVisible)
+                visible = showExpandedHeader && (
+                    !expressiveUiEnabled ||
+                        activeTab == RepoListTab.SEARCH ||
+                        localFilterVisible ||
+                        (activeTab == RepoListTab.STARRED && showStarListFilters)
+                    )
             ) {
                 Column {
                     if (!expressiveUiEnabled) {
@@ -1270,6 +1423,14 @@ private fun RepoListPane(
                             hasUnloadedPages = hasUnloadedStarredPages,
                             onAttached = { isLocalFilterFieldAttached = true },
                             onDetached = { isLocalFilterFieldAttached = false }
+                        )
+                    }
+                    if (activeTab == RepoListTab.STARRED && showStarListFilters) {
+                        Spacer(Modifier.height(8.dp))
+                        StarListFilterRow(
+                            starLists = starLists,
+                            selectedListId = selectedStarListId,
+                            onSelectList = { listId -> selectStarList(listId) }
                         )
                     }
                     if (activeTab == RepoListTab.SEARCH) {
@@ -1396,13 +1557,24 @@ private fun RepoListPane(
 
         PullToRefreshBox(
             isRefreshing = isRefreshing && hasCurrentItems,
-            onRefresh = { loadRepos(forceRefresh = true) },
+            onRefresh = { refreshCurrentRepos() },
             modifier = Modifier.fillMaxSize().imePadding().nestedScroll(headerNestedScroll)
         ) {
             val repoListTabBody: @Composable (RepoListTab) -> Unit = { pageTab ->
                 val isPageActive = pageTab == activeTab
                 val apiLang = trendingLang.takeUnless { it == "All" }
                 val trimmedQuery = searchQuery.trim()
+                val pageSelectedListId = selectedStarListId
+                val pageSelectedStarList = if (pageTab == RepoListTab.STARRED) {
+                    selectedStarList(starLists, pageSelectedListId)
+                } else {
+                    null
+                }
+                val pageStarListDescription = if (pageTab == RepoListTab.STARRED) {
+                    starListDescription(pageSelectedStarList)
+                } else {
+                    null
+                }
                 val pageTrendingRepos = when {
                     isPageActive -> trendingRepos
                     pageTab == RepoListTab.SEARCH && submittedSearchQuery.isBlank() ->
@@ -1412,7 +1584,11 @@ private fun RepoListPane(
                 val pageRepos = when {
                     isPageActive -> repos
                     pageTab == RepoListTab.MINE -> container.repository.peekViewerRepositories().orEmpty()
-                    pageTab == RepoListTab.STARRED -> container.repository.peekStarredRepositories().orEmpty()
+                    pageTab == RepoListTab.STARRED -> if (pageSelectedListId != null) {
+                        container.repository.peekStarListRepositories(pageSelectedListId).orEmpty()
+                    } else {
+                        container.repository.peekStarredRepositories().orEmpty()
+                    }
                     pageTab == RepoListTab.SEARCH && submittedSearchQuery.isNotBlank() && searchKind == GlobalSearchKind.REPOSITORIES ->
                         container.repository.peekSearchRepositories(trimmedQuery).orEmpty()
                     else -> emptyList()
@@ -1433,10 +1609,10 @@ private fun RepoListPane(
                     filterActive = pageFilterActive,
                     hasLoadedRepos = pageRepos.isNotEmpty(),
                     filteredReposEmpty = pageFilteredRepos.isEmpty(),
-                    hasMoreStarred = starredPagination.hasMore,
-                    starredPageLoadFailed = starredPagination.loadFailed,
-                    starredScanLimitReached = starredPagination.scanLimitReached,
-                    starredRefreshFailed = starredPagination.refreshFailed
+                    hasMoreStarred = pageSelectedListId == null && starredPagination.hasMore,
+                    starredPageLoadFailed = pageSelectedListId == null && starredPagination.loadFailed,
+                    starredScanLimitReached = pageSelectedListId == null && starredPagination.scanLimitReached,
+                    starredRefreshFailed = pageSelectedListId == null && starredPagination.refreshFailed
                 )
                 val pageFilterNoMatches = pageFilterEmptyMode == RepoLocalFilterEmptyMode.NO_MATCHES
                 val pageIssueHits = when {
@@ -1471,7 +1647,11 @@ private fun RepoListPane(
                 } else {
                     when (pageTab) {
                         RepoListTab.MINE -> container.repository.peekViewerRepositories() == null
-                        RepoListTab.STARRED -> container.repository.peekStarredRepositories() == null
+                        RepoListTab.STARRED -> if (pageSelectedListId != null) {
+                            container.repository.peekStarListRepositories(pageSelectedListId) == null
+                        } else {
+                            container.repository.peekStarredRepositories() == null
+                        }
                         RepoListTab.SEARCH -> if (submittedSearchQuery.isBlank()) {
                             container.repository.peekTrendingRepositories(apiLang) == null
                         } else {
@@ -1509,7 +1689,7 @@ private fun RepoListPane(
                             icon = Lucide.ShieldAlert,
                             title = pageError,
                             actionLabel = strings.retry,
-                            onAction = { loadRepos(forceRefresh = true) },
+                            onAction = { refreshCurrentRepos() },
                             iconTint = MaterialTheme.colorScheme.error
                         )
                     }
@@ -1549,7 +1729,7 @@ private fun RepoListPane(
                             icon = Lucide.ShieldAlert,
                             title = errorMsg ?: strings.failedLoadStarredRepos,
                             actionLabel = strings.retry,
-                            onAction = { loadRepos(forceRefresh = true) },
+                            onAction = { refreshCurrentRepos() },
                             iconTint = MaterialTheme.colorScheme.error
                         )
                     }
@@ -1595,9 +1775,10 @@ private fun RepoListPane(
                                 } else {
                                     strings.noSearchMatches(strings.searchKindLabel(searchKind), submittedSearchQuery)
                                 }
-                                RepoListTab.STARRED -> strings.noStarredRepos
+                                RepoListTab.STARRED -> starredEmptyMessage(pageSelectedListId, strings)
                                 RepoListTab.MINE -> strings.noReposFound
-                            }
+                            },
+                            subtitle = pageStarListDescription
                         )
                     }
 
@@ -1685,7 +1866,21 @@ private fun RepoListPane(
                             contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = rememberMaxxingDockBottomPadding(legacyBottom = 84.dp)),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            if (isPageActive && pageTab == RepoListTab.STARRED && starredPagination.refreshFailed) {
+                            if (pageTab == RepoListTab.STARRED && pageStarListDescription != null) {
+                                item(key = "star_list_description", contentType = "list_description") {
+                                    Text(
+                                        text = pageStarListDescription,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp)
+                                    )
+                                }
+                            }
+                            if (
+                                isPageActive &&
+                                pageTab == RepoListTab.STARRED &&
+                                (starredPagination.refreshFailed || (pageSelectedListId != null && pageError != null))
+                            ) {
                                 item(key = "starred_refresh_error", contentType = "error_banner") {
                                     Surface(
                                         shape = MaterialTheme.shapes.small,
@@ -1703,7 +1898,7 @@ private fun RepoListPane(
                                                 color = MaterialTheme.colorScheme.onErrorContainer,
                                                 modifier = Modifier.weight(1f)
                                             )
-                                            TextButton(onClick = { loadRepos(forceRefresh = true) }) {
+                                            TextButton(onClick = { refreshCurrentRepos() }) {
                                                 Text(strings.retry)
                                             }
                                         }
@@ -1719,6 +1914,7 @@ private fun RepoListPane(
                             }
                             if (isPageActive &&
                                 pageTab == RepoListTab.STARRED &&
+                                pageSelectedListId == null &&
                                 starredPagination.hasMore &&
                                 !pageFilterActive
                             ) {
@@ -1735,7 +1931,7 @@ private fun RepoListPane(
                                             TextButton(
                                                 onClick = {
                                                     when {
-                                                        starredPagination.refreshFailed -> loadRepos(forceRefresh = true)
+                                                        starredPagination.refreshFailed -> refreshCurrentRepos()
                                                         starredPagination.scanLimitReached ->
                                                             starredPagination = starredPagination.retryScanLimit()
                                                         else ->

@@ -325,6 +325,7 @@ editorCharCountOther	7301 chars
 editorLineCountOne	7301 line
 editorLineCountOther	7301 lines
 editorMetricsLabel	zqa1 · zqb2
+emptyStarList	No repositories in this list.
 enableGitHubLinks	Enable github.com Links
 enableOsAlerts	Enable OS Alerts
 enableOsAlertsDesc	Android notifications with Mark Read / Done actions & Linux notify-send.
@@ -1097,6 +1098,7 @@ signInWelcome	Welcome, @zqa1!
 signInWithGitHubButton	Sign in with GitHub
 signOut	Sign Out
 star	Star
+starListsAll	All starred
 starred	Starred
 starredFilterScanLimitReached	Paused scanning starred repositories at the search limit.
 starredGist	Starred gist

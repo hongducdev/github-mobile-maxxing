@@ -47,6 +47,7 @@ import dev.maxxing.github.model.RepoPage
 import dev.maxxing.github.model.RepoSummary
 import dev.maxxing.github.model.ReviewEvent
 import dev.maxxing.github.model.SecurityAdvisorySummary
+import dev.maxxing.github.model.StarListSummary
 import dev.maxxing.github.model.TagRef
 import dev.maxxing.github.model.TreeEntry
 import dev.maxxing.github.model.UserProfile
@@ -342,6 +343,8 @@ private data class WorkflowRunsKey(val owner: String, val repo: String, val work
 private data class WorkflowRunIdKey(val owner: String, val repo: String, val runId: Long)
 private data class DiscussionsKey(val owner: String, val repo: String, val categoryId: String?)
 
+private const val VIEWER_STAR_LISTS_CACHE_KEY = "VIEWER"
+
 private fun normalizeRepoPair(owner: String, repo: String): Pair<String, String> {
     val cleanOwner = owner.trim().lowercase()
     val cleanRepo = repo.trim().lowercase()
@@ -622,6 +625,8 @@ class GitHubRepository(
     private val pullFilesCache = LruMemoryCache<IssuePullKey, List<PullFileChange>>(ttl = 60.seconds, maxEntries = 48)
     private val pullReviewSyncCache = LruMemoryCache<IssuePullKey, PullReviewSyncState>(ttl = 60.seconds, maxEntries = 48)
     private val viewerReposCache = LruMemoryCache<String, List<RepoSummary>>(ttl = 300.seconds, maxEntries = 4)
+    private val viewerStarListsCache = LruMemoryCache<String, List<StarListSummary>>(ttl = 300.seconds, maxEntries = 2)
+    private val starListReposCache = LruMemoryCache<String, List<RepoSummary>>(ttl = 300.seconds, maxEntries = 32)
 
     // Guards viewer starred pagination state; internal so lock-contention cleanup tests can hold it.
     internal val viewerStarredMutex = Mutex()
@@ -694,6 +699,8 @@ class GitHubRepository(
         pullFilesCache.clear()
         pullReviewSyncCache.clear()
         viewerReposCache.clear()
+        viewerStarListsCache.clear()
+        starListReposCache.clear()
         viewerStarredMutex.withLock { resetViewerStarredPaginationLocked() }
         userStarredNextCursors.clear()
         userStarredHasNextPages.clear()
@@ -767,6 +774,15 @@ class GitHubRepository(
     fun peekViewerRepositories(): List<RepoSummary>? = viewerReposCache.peek("MY")
 
     fun peekStarredRepositories(): List<RepoSummary>? = viewerReposCache.peek("STARRED")
+
+    fun peekViewerStarLists(): List<StarListSummary>? =
+        viewerStarListsCache.peek(VIEWER_STAR_LISTS_CACHE_KEY)
+
+    fun peekStarListRepositories(listId: String): List<RepoSummary>? {
+        val normalizedListId = listId.trim()
+        if (normalizedListId.isEmpty()) return null
+        return starListReposCache.peek(normalizedListId)
+    }
 
     fun peekSearchRepositories(query: String): List<RepoSummary>? = searchReposCache.peek(query.trim())
 
@@ -1541,6 +1557,38 @@ class GitHubRepository(
         }
     }
 
+    suspend fun getViewerStarLists(forceRefresh: Boolean = false): Result<List<StarListSummary>> =
+        cachedFetch(
+            cache = viewerStarListsCache,
+            cacheKey = VIEWER_STAR_LISTS_CACHE_KEY,
+            flightNamespace = "viewerStarLists",
+            forceRefresh = forceRefresh
+        ) {
+            when (activeProviderType()) {
+                ProviderType.GITHUB -> graphQlService.fetchViewerStarLists()
+                ProviderType.FORGEJO_GITEA, ProviderType.LOCAL -> emptyList()
+            }
+        }
+
+    suspend fun getStarListRepositories(
+        listId: String,
+        forceRefresh: Boolean = false
+    ): Result<List<RepoSummary>> {
+        val normalizedListId = listId.trim()
+        if (normalizedListId.isEmpty()) return Result.success(emptyList())
+        return cachedFetch(
+            cache = starListReposCache,
+            cacheKey = normalizedListId,
+            flightNamespace = "starListRepos",
+            forceRefresh = forceRefresh
+        ) {
+            when (activeProviderType()) {
+                ProviderType.GITHUB -> graphQlService.fetchStarListRepositories(normalizedListId)
+                ProviderType.FORGEJO_GITEA, ProviderType.LOCAL -> emptyList()
+            }
+        }
+    }
+
     suspend fun searchRepositories(query: String, forceRefresh: Boolean = false): Result<List<RepoSummary>> {
         val trimmed = query.trim()
         if (trimmed.isEmpty()) return Result.success(emptyList())
@@ -1750,6 +1798,8 @@ class GitHubRepository(
             resetViewerStarredPaginationLocked()
         }
         viewerReposCache.invalidate("MY")
+        viewerStarListsCache.clear()
+        starListReposCache.clear()
         searchReposCache.clear()
         trendingReposCache.clear()
     }

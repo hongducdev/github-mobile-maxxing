@@ -325,6 +325,7 @@ editorCharCountOther	7301 字元
 editorLineCountOne	7301 行
 editorLineCountOther	7301 行
 editorMetricsLabel	zqa1 · zqb2
+emptyStarList	此清單中沒有倉庫。
 enableGitHubLinks	啟用 github.com 連結
 enableOsAlerts	啟用系統通知
 enableOsAlertsDesc	Android 通知（含“標為已讀”“完成”操作）以及 Linux notify-send 通知。
@@ -1097,6 +1098,7 @@ signInWelcome	歡迎，@zqa1！
 signInWithGitHubButton	使用 GitHub 登入
 signOut	退出登入
 star	星標
+starListsAll	全部星標
 starred	已星標
 starredFilterScanLimitReached	掃描星標倉庫已達到搜尋上限，已暫停。
 starredGist	已給 Gist 加星標

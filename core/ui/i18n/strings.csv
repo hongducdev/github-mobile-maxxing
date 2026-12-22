@@ -228,6 +228,7 @@ exploreTitle,,Explore,探索,探索,探索
 repositoriesTitle,,Repositories,リポジトリ,仓库,倉庫
 repoTabMine,,My Repos,自分,我的仓库,我的倉庫
 repoTabStarred,,Starred,スター,已星标,已星標
+starListsAll,,All starred,すべてのスター,全部星标,全部星標
 repoTabExplore,,Explore,探索,探索,探索
 searchInLabel,,Search in,検索対象,搜索范围,搜尋範圍
 searchKindRepos,,Repos,リポジトリ,仓库,倉庫
@@ -244,6 +245,7 @@ loadingResults,,Loading results...,検索結果を読み込み中...,正在加�
 noTrendingFound,,No trending repositories found.,トレンドリポジトリが見つかりません。,未找到热门仓库。,未找到熱門倉庫。
 noSearchMatches,String;String,"No {0} matched ""{1}"".",「{1}」に一致する結果はありません（検索対象: {0}）。,没有与“{1}”匹配的{0}。,沒有與“{1}”匹配的{0}。
 noStarredRepos,,No starred repositories found.,スター済みのリポジトリはありません。,未找到星标仓库。,未找到星標倉庫。
+emptyStarList,,No repositories in this list.,このリストにはリポジトリがありません。,此列表中没有仓库。,此清單中沒有倉庫。
 noReposFound,,No repositories found.,リポジトリが見つかりません。,未找到仓库。,未找到倉庫。
 filterReposPlaceholder,,Filter repositories...,リポジトリを絞り込み...,筛选仓库...,篩選倉庫...
 noFilteredRepos,String,"No repositories matched ""{0}"".",「{0}」に一致するリポジトリはありません。,没有与“{0}”匹配的仓库。,沒有與“{0}”匹配的倉庫。
